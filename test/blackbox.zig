@@ -328,6 +328,85 @@ test "blackbox: the binary runs and reports a version" {
     try r.expectCode(0);
 }
 
+test "blackbox: import keeps an alias and its knowledge bound to the same SSH endpoint" {
+    const t = std.testing;
+    var f = try Fixture.init(t.allocator, "import_endpoint");
+    defer f.deinit();
+    try f.seedServer();
+    {
+        var store = try f.open();
+        defer store.close();
+        try Store.facts.set(&store, 1, "location", "local", 100);
+    }
+
+    const path = try std.fmt.allocPrint(f.allocator, "{s}/backup.json", .{f.dir});
+    defer f.allocator.free(path);
+    try std.Io.Dir.cwd().writeFile(f.io, .{ .sub_path = path, .data =
+        \\{"v":1,"exportedAt":0,"servers":[{
+        \\  "name":"box","host":"remote.invalid","port":1,"username":"ubuntu",
+        \\  "facts":[{"key":"location","value":"remote"}],
+        \\  "memories":[{"key":"deploy","content":"remote-only memory"}]
+        \\}]}
+    });
+    defer std.Io.Dir.cwd().deleteFile(f.io, path) catch {};
+
+    const base = [_][]const u8{ "--db", f.db, "--json", "import", path };
+    for ([_][]const []const u8{
+        &(base ++ .{"--dry-run"}),
+        &base,
+        &(base ++ .{ "--strategy", "ours" }),
+        &(base ++ .{ "--strategy", "theirs" }),
+    }) |argv| {
+        const result = try run(&f, argv);
+        defer result.deinit(f.allocator);
+        try result.expectCode(0);
+        const parsed = try std.json.parseFromSlice(std.json.Value, f.allocator, result.stdout, .{});
+        defer parsed.deinit();
+        const plan = jsonAt(parsed.value, "plan").?.array.items;
+        try t.expectEqual(1, plan.len);
+        try t.expectEqualStrings("conflict", jsonAt(plan[0], "state").?.string);
+        try t.expectEqual(1, jsonAt(plan[0], "skippedChildren.memories").?.integer);
+        try t.expectEqual(1, jsonAt(plan[0], "skippedChildren.facts").?.integer);
+        try t.expectEqual(0, jsonAt(parsed.value, "summary.applied").?.integer);
+        try t.expectEqual(1, jsonAt(parsed.value, "summary.skippedConflicts").?.integer);
+    }
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var store = try f.open();
+    defer store.close();
+    const server = (try Store.servers.getByName(&store, arena.allocator(), "box")).?;
+    try t.expectEqualStrings("127.0.0.1", server.host);
+    const facts = try Store.facts.list(&store, arena.allocator(), server.id);
+    try t.expectEqual(1, facts.len);
+    try t.expectEqualStrings("local", facts[0].value);
+    try t.expectEqual(0, (try Store.memories.exportAll(&store, arena.allocator(), server.id)).len);
+}
+
+test "blackbox: dry-run and apply reject duplicate server aliases before opening the store" {
+    const t = std.testing;
+    var f = try Fixture.init(t.allocator, "import_duplicate");
+    defer f.deinit();
+    const path = try std.fmt.allocPrint(f.allocator, "{s}/duplicate.json", .{f.dir});
+    defer f.allocator.free(path);
+    try std.Io.Dir.cwd().writeFile(f.io, .{ .sub_path = path, .data =
+        \\{"v":1,"exportedAt":0,"servers":[
+        \\  {"name":"dup","host":"one.invalid","username":"ubuntu"},
+        \\  {"name":"dup","host":"two.invalid","username":"ubuntu"}
+        \\]}
+    });
+    defer std.Io.Dir.cwd().deleteFile(f.io, path) catch {};
+
+    const base = [_][]const u8{ "--db", f.db, "--json", "import", path };
+    for ([_][]const []const u8{ &(base ++ .{"--dry-run"}), &base }) |argv| {
+        const result = try run(&f, argv);
+        defer result.deinit(f.allocator);
+        try result.expectCode(1);
+        try result.expectSays("duplicate server alias 'dup'");
+        try t.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(f.io, f.db, .{}));
+    }
+}
+
 test "blackbox: a bare `exit` cannot swallow the wrapper's exit marker" {
     const t = std.testing;
     var f = try Fixture.init(t.allocator, "wrapper");
@@ -7825,4 +7904,176 @@ test "blackbox: the installed tmux starts and draws a session on a host with no 
         std.debug.print("probe said:\n{s}\nstderr:\n{s}\n", .{ out, r.stderr });
         return err;
     };
+}
+
+test "remote publish addresses the directory entry itself in both modes" {
+    const t = std.testing;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    var f = try Fixture.init(t.allocator, "publish_exact");
+    defer f.deinit();
+    var dir = try std.Io.Dir.cwd().openDir(f.io, f.dir, .{});
+    defer dir.close(f.io);
+    const part = "output.terminus-part";
+    const dest = "output";
+    const name = "publish.sh";
+    defer dir.deleteFile(f.io, name) catch {};
+    defer dir.deleteFile(f.io, part) catch {};
+    for ([_]bool{ false, true }) |no_clobber| {
+        var capture = Terminus.Core.Scripted.init(arena, &.{.{ .reply = .{
+            .exit_code = 0,
+            .stdout = @constCast(""),
+            .stderr = @constCast(""),
+        } }});
+        try Terminus.Core.transfer.publishRemote(capture.executor(), arena, part, dest, no_clobber);
+        try dir.writeFile(f.io, .{
+            .sub_path = name,
+            .data = try std.mem.concat(arena, u8, &.{ "PATH=/usr/bin:/bin:$PATH\n", capture.seen.items[0], "\n" }),
+        });
+        try dir.writeFile(f.io, .{ .sub_path = part, .data = "payload" });
+        try dir.createDir(f.io, dest, .default_dir);
+        defer dir.deleteDir(f.io, dest) catch {};
+        const refused = try runPosixShell(arena, f.io, name, .{ .path = f.dir });
+        const code = switch (refused.term) {
+            .exited => |c| c,
+            else => return error.ShellDidNotExitNormally,
+        };
+        if (no_clobber) try t.expectEqual(@as(u8, 47), code) else try t.expect(code != 0);
+        // rmdir also proves the host did not leave a staging file inside.
+        try dir.deleteDir(f.io, dest);
+        try t.expectEqualStrings("payload", try dir.readFileAlloc(f.io, part, arena, .limited(10)));
+
+        const published = try runPosixShell(arena, f.io, name, .{ .path = f.dir });
+        try t.expectEqual(std.process.Child.Term{ .exited = 0 }, published.term);
+        try t.expectEqualStrings("payload", try dir.readFileAlloc(f.io, dest, arena, .limited(10)));
+        try dir.deleteFile(f.io, dest);
+    }
+}
+
+test "binary resume shell preserves the prefix and acknowledges only complete chunks" {
+    const t = std.testing;
+    const transfer = Terminus.Core.transfer;
+    var pool = std.heap.ArenaAllocator.init(t.allocator);
+    defer pool.deinit();
+    const arena = pool.allocator();
+    var f = try Fixture.init(t.allocator, "resume_stream");
+    defer f.deinit();
+    var dir = try std.Io.Dir.cwd().openDir(f.io, f.dir, .{});
+    defer dir.close(f.io);
+    const path = "part's file";
+    const prefix = "prefix\x00\n";
+    const tail = try arena.alloc(u8, transfer.resume_stream_chunk + 19);
+    for (tail, 0..) |*byte, i| byte.* = @truncate(i);
+    const total = prefix.len + tail.len;
+    const file_limit: std.Io.Limit = .limited(total + 1);
+    defer for ([_][]const u8{ path, "input", "reply", "resume.sh" }) |name| {
+        dir.deleteFile(f.io, name) catch {};
+    };
+    const Harness = struct {
+        fn run(fixture: *Fixture, cwd: std.Io.Dir, alloc: std.mem.Allocator, setup: []const u8, command: []const u8) !std.process.RunResult {
+            try cwd.writeFile(fixture.io, .{
+                .sub_path = "resume.sh",
+                .data = try std.mem.concat(alloc, u8, &.{ "PATH=/usr/bin:/bin:$PATH\n", setup, "\n", command, "\n" }),
+            });
+            return runPosixShell(alloc, fixture.io, "resume.sh", .{ .path = fixture.dir });
+        }
+    };
+    const push = try transfer.resumeStreamCommand(arena, .push, path, prefix.len, total);
+    const pull = try transfer.resumeStreamCommand(arena, .pull, path, prefix.len, total);
+
+    try dir.writeFile(f.io, .{ .sub_path = path, .data = prefix });
+    try dir.writeFile(f.io, .{ .sub_path = "input", .data = tail });
+    const missing_push = try Harness.run(&f, dir, arena, "PATH=/missing-tools\nexec < input", push);
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, missing_push.term);
+    try t.expectEqualStrings("U", missing_push.stdout);
+    try t.expectEqualStrings(prefix, try dir.readFileAlloc(f.io, path, arena, file_limit));
+
+    const uploaded = try Harness.run(&f, dir, arena, "exec < input", push);
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, uploaded.term);
+    try t.expectEqualStrings("RAA", uploaded.stdout);
+    const full = try dir.readFileAlloc(f.io, path, arena, file_limit);
+    try t.expectEqual(total, full.len);
+    try t.expectEqualSlices(u8, prefix, full[0..prefix.len]);
+    try t.expectEqualSlices(u8, tail, full[prefix.len..]);
+
+    for ([_]transfer.Direction{ .push, .pull }) |direction| {
+        const at_end = try transfer.resumeStreamCommand(arena, direction, path, total, total);
+        const complete = try Harness.run(&f, dir, arena, "exec < /dev/null", at_end);
+        try t.expectEqual(std.process.Child.Term{ .exited = 0 }, complete.term);
+        try t.expectEqualStrings("R", complete.stdout);
+    }
+
+    const missing_pull = try Harness.run(&f, dir, arena, "PATH=/missing-tools", pull);
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, missing_pull.term);
+    try t.expectEqualStrings("U", missing_pull.stdout);
+    const downloaded = try Harness.run(&f, dir, arena, "exec > reply", pull);
+    try t.expectEqual(std.process.Child.Term{ .exited = 0 }, downloaded.term);
+    const reply = try dir.readFileAlloc(f.io, "reply", arena, file_limit);
+    try t.expectEqual(tail.len + 1, reply.len);
+    try t.expectEqualSlices(u8, "R", reply[0..1]);
+    try t.expectEqualSlices(u8, tail, reply[1..]);
+
+    // A retry against a partial that has advanced must stop before appending.
+    const stale = try Harness.run(&f, dir, arena, "exec < input", push);
+    try t.expect(stale.term == .exited and stale.term.exited != 0);
+    try t.expectEqualSlices(u8, full, try dir.readFileAlloc(f.io, path, arena, file_limit));
+
+    try dir.writeFile(f.io, .{ .sub_path = path, .data = prefix });
+    try dir.writeFile(f.io, .{ .sub_path = "input", .data = tail[0 .. tail.len - 1] });
+    const interrupted = try Harness.run(&f, dir, arena, "exec < input", push);
+    try t.expect(interrupted.term == .exited and interrupted.term.exited != 0);
+    try t.expectEqualStrings("RA", interrupted.stdout);
+    const partial = try dir.readFileAlloc(f.io, path, arena, file_limit);
+    const confirmed = prefix.len + transfer.resume_stream_chunk;
+    try t.expect(partial.len >= confirmed);
+    try t.expectEqualSlices(u8, full[0..confirmed], partial[0..confirmed]);
+}
+
+test "blackbox: sync pull preview matches tar exclusions and propagates find failures" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd: std.process.Child.Cwd = .{ .dir = tmp.dir };
+    const prepare =
+        \\set -e
+        \\PATH=/usr/bin:/bin:$PATH
+        \\mkdir -p "tree/O'Brien/nested" "tree/cache7" "tree/keep" actual
+        \\printf hello > "tree/keep/two words"
+        \\printf 123 > tree/root
+        \\printf skipped > "tree/O'Brien/nested/name"
+        \\printf skipped > tree/cache7/name
+        \\printf skipped > tree/keep/file.tmp.bak
+        \\tar -cf selected.tar -C tree "--exclude=*O'Brien*" '--exclude=*cache[0-9]*' '--exclude=*.tmp*' .
+        \\tar -xf selected.tar -C actual
+        \\test -f 'actual/keep/two words' && test -f actual/root
+        \\test ! -e "actual/O'Brien" && test ! -e actual/cache7 && test ! -e actual/keep/file.tmp.bak
+    ;
+    const probe = try Terminus.Cli.syncPullProbeScript(arena, "tree", &.{ "O'Brien", "cache[0-9]", ".tmp" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "preview.sh", .data = try std.mem.join(arena, "\n", &.{ prepare, probe }) });
+    const result = try runPosixShell(arena, t.io, "preview.sh", cwd);
+    if (result.term != .exited or result.term.exited != 0) {
+        std.debug.print("sync preview failed: {s}\n", .{result.stderr});
+        return error.PreviewFailed;
+    }
+    try t.expectEqualStrings("2\n8\n", result.stdout);
+
+    const portable = try std.mem.join(arena, "\n", &.{
+        "PATH=/usr/bin:/bin:$PATH",
+        "find() { if [ \"$2\" = -prune ]; then return 1; fi; command find \"$@\"; }",
+        probe,
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "preview.sh", .data = portable });
+    const fallback = try runPosixShell(arena, t.io, "preview.sh", cwd);
+    try t.expect(fallback.term == .exited and fallback.term.exited == 0);
+    try t.expectEqualStrings(result.stdout, fallback.stdout);
+
+    const interrupted = try std.mem.join(arena, "\n", &.{ "find() { printf '99\\n'; return 1; }", probe });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "preview.sh", .data = interrupted });
+    const failure = try runPosixShell(arena, t.io, "preview.sh", cwd);
+    try t.expect(failure.term == .exited and failure.term.exited != 0);
+    try t.expectEqualStrings("", failure.stdout);
 }

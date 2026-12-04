@@ -12,7 +12,7 @@ const usage =
     \\  daemon status [--json]     is a daemon running? (pid)
     \\  daemon stop                ask the daemon to exit now (graceful)
     \\  daemon restart [--force]   stop it; --force
-    \\                             hard-kills a wedged daemon via its pidfile
+    \\                             terminates the recorded daemon instance outside its socket
     \\  daemon run                 serve in the foreground
     \\
 ;
@@ -38,7 +38,7 @@ pub fn run(ctx: *Cli.Ctx, raw_args: []const []const u8) !void {
                 try ctx.out.print("daemon not running\n", .{}),
         }
     } else if (std.mem.eql(u8, verb, "stop")) {
-        const stopped = Core.DaemonClient.stopDaemon(ctx.io, ctx.arena, ctx.environ);
+        const stopped = gracefulStop(ctx);
         switch (ctx.out.format) {
             .json => try ctx.out.json(.{ .ok = true, .stopped = stopped }),
             .human => try ctx.out.print("{s}\n", .{if (stopped) "daemon stopped" else "daemon was not running"}),
@@ -46,16 +46,19 @@ pub fn run(ctx: *Cli.Ctx, raw_args: []const []const u8) !void {
     } else if (std.mem.eql(u8, verb, "restart")) {
         // --force hard-kills a wedged daemon whose socket no longer answers.
         if (parsed.boolean("force")) {
-            const result = Core.DaemonClient.forceKillDaemon(ctx.io, ctx.arena, ctx.environ);
+            const result = Core.DaemonClient.forceKillDaemon(ctx.io, ctx.arena, ctx.environ) catch |err| switch (err) {
+                error.UnverifiedDaemonRecord => fatal("cannot verify the daemon identity from its PID file; use 'terminus daemon stop' or stop the old instance through its process supervisor", .{}),
+                else => fatal("cannot confirm daemon termination: {s}", .{@errorName(err)}),
+            };
             switch (ctx.out.format) {
                 .json => try ctx.out.json(.{ .ok = true, .forced = true, .killed = result.killed, .pid = result.pid }),
                 .human => if (result.killed)
-                    try ctx.out.print("daemon force-killed (pid {?d}); Windows commands use direct SSH\n", .{result.pid})
+                    try ctx.out.print("daemon force-killed (pid {?d})\n", .{result.pid})
                 else
-                    try ctx.out.print("no daemon to kill; stale files cleared\n", .{}),
+                    try ctx.out.print("no running instance matches the daemon record\n", .{}),
             }
         } else {
-            const stopped = Core.DaemonClient.stopDaemon(ctx.io, ctx.arena, ctx.environ);
+            const stopped = gracefulStop(ctx);
             switch (ctx.out.format) {
                 .json => try ctx.out.json(.{ .ok = true, .forced = false, .stopped = stopped }),
                 .human => try ctx.out.print("{s}\n", .{if (stopped) "daemon stopped" else "daemon was not running"}),
@@ -64,4 +67,9 @@ pub fn run(ctx: *Cli.Ctx, raw_args: []const []const u8) !void {
     } else {
         fatal("unknown verb 'daemon {s}'\n{s}", .{ verb, usage });
     }
+}
+
+fn gracefulStop(ctx: *Cli.Ctx) bool {
+    return Core.DaemonClient.stopDaemon(ctx.io, ctx.arena, ctx.environ) catch |err|
+        fatal("daemon stop was not acknowledged: {s}; use 'terminus daemon restart --force' to stop a verified instance", .{@errorName(err)});
 }

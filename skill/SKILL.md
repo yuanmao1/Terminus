@@ -54,11 +54,10 @@ After that:
   one, and changing a server's `--host` or `--port` leaves it unpinned at the
   new address.
 
-The daemon receives the active pins with each request and compares the key; it
-does not open the database or decide what to trust. Its pool key includes that
-authority, so a connection authorised by one pin cannot be reused under
-another. Trust-on-first-use remains direct-only because recording trust needs
-the process that owns the database.
+The CLI sends the active pins with each daemon request. Serial requests on one
+CLI socket reuse its authenticated SSH connection while the endpoint, credentials
+and pins match. A change to any of these requires fresh authentication.
+Trust-on-first-use runs directly because the CLI owns the database that records the pin.
 
 ## Optional remote helper
 
@@ -1275,10 +1274,12 @@ an interruption.
   and says which — `failed_source_changed` or
   `failed_remote_partial_mismatch` — and moves nothing. Both are decided
   failures, so `--restart` is then available if you want to start over.
-- **resuming is exec-only.** libssh2's scp support moves a whole file from byte
-  zero and has no ranged form, so `--via scp` with `--resume` is refused; an
-  unpinned resume reports `backendReason` saying why it had no choice.
-  `resumedFrom` in `--json` is where this run's first byte went.
+- Above offset zero, **resuming is exec-only**. Automatic resume opens one binary SSH exec channel.
+  Uploads advance the checkpoint only after the host confirms the bytes.
+  Hosts missing the required stream tools fall back to chunked exec before
+  data transfer begins. `--via exec` explicitly selects chunked exec.
+  SCP transfers whole files, so `--via scp --resume` is refused.
+  The JSON fields `resumedFrom` and `backendReason` report the offset and selection.
 
 `--restart` releases the holder's claim and starts the replacement in the same
 transaction — so the path is never free with nothing on the way to it — and it
@@ -1415,11 +1416,17 @@ terminus import backup.json --dry-run --json
 #   every item is labeled new | identical | conflict (local vs incoming shown)
 
 terminus import backup.json                    # apply additions only; conflicts stay local
-terminus import backup.json --strategy theirs  # conflicts: incoming wins
+terminus import backup.json --strategy theirs  # take conflicting knowledge for the same endpoint
 terminus import backup.json --only web1,prod   # limit to specific servers
 ```
 
-For conflicts you want to resolve individually: read both values from the
+If the same alias has a different host, port, or username, every strategy keeps
+the local endpoint and skips that incoming server's memories and facts. The plan
+shows both endpoints and the number of skipped items. To keep both, change the
+alias in the backup or run `terminus server rename <old-name> <new-name>`
+locally before importing again.
+
+For knowledge conflicts you want to resolve individually: read both values from the
 dry-run plan, then write the merged truth with `memory add --key ...`
 (it upserts). Re-import is idempotent — identical items are skipped.
 
@@ -1571,6 +1578,13 @@ and have the override recorded on the trail.
 A `sync pull` reads the remote directory rather than writing it, and `--dry-run`
 changes nothing in either direction. Both still get a row you can find, and
 neither holds the barrier, so previewing a push does not refuse the push.
+
+Repeated pulls replace matching local files and keep local-only entries.
+Both the preview and the completed pull report the number and total logical size
+of selected regular files. A file/directory type conflict stops publication.
+The local destination reserves `.terminus-sync-pull` while publishing.
+If an interrupted pull leaves that directory, inspect its `old` tree for
+original files before starting another pull into the same destination.
 
 ## Docker containers: a typed state, and a wait that cannot lie about it
 

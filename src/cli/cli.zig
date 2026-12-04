@@ -6,6 +6,7 @@ pub const Output = @import("output.zig");
 pub const Dispatch = @import("dispatch.zig");
 pub const Args = @import("args.zig");
 pub const Setup = @import("cmd_setup.zig");
+pub const syncPullProbeScript = @import("cmd_sync.zig").probeScript;
 /// The one reader for `skill/SKILL.md`, shared by the drift gates in
 /// `cmd_job.zig` and `cmd_session.zig`.
 ///
@@ -2130,11 +2131,17 @@ pub fn storeFatal(store: *Store, err: anyerror) noreturn {
 }
 
 pub fn parseArgs(ctx: *Ctx, raw: []const []const u8) Args.Parsed {
-    return Args.parse(ctx.arena, raw) catch |err| switch (err) {
-        error.MissingFlagValue => fail("a flag is missing its value", .{}),
-        error.UnknownFlagSyntax => fail("malformed flag", .{}),
+    var bad_name: []const u8 = "";
+    return Args.parseDiagnosed(ctx.arena, raw, &bad_name) catch |err| failArg(err, bad_name);
+}
+
+pub fn failArg(err: Args.ParseError, name: []const u8) noreturn {
+    switch (err) {
+        error.MissingFlagValue => fail("--{s} requires a value (use --{s}=VALUE for a literal option name)", .{ name, name }),
+        error.UnknownFlag => fail("unknown option '--{s}'", .{name}),
+        error.InvalidBoolean => fail("--{s} expects true or false", .{name}),
         error.OutOfMemory => fail("out of memory", .{}),
-    };
+    }
 }
 
 /// What the byte-exact command channels found in the text they read.

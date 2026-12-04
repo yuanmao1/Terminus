@@ -7,7 +7,7 @@
 //!
 //!   import backup.json --dry-run          # structured merge plan, no writes
 //!   import backup.json                    # apply only conflict-free items
-//!   import backup.json --strategy theirs  # conflicts: incoming wins
+//!   import backup.json --strategy theirs  # same-endpoint knowledge: incoming wins
 //!   import backup.json --strategy ours    # conflicts: local wins (= skip)
 //!   import backup.json --only prod,web1   # limit to specific servers
 //!
@@ -35,8 +35,8 @@ const import_usage =
     \\
     \\Merges an export file into the local store. Default applies only
     \\conflict-free additions; --strategy decides conflicts (ours = keep
-    \\local, theirs = take incoming). --dry-run prints the merge plan
-    \\(new/identical/conflict per item) without writing anything.
+    \\local, theirs = take incoming). If one alias names different SSH
+    \\endpoints, rename one before merging. --dry-run prints the merge plan.
     \\
 ;
 
@@ -235,6 +235,11 @@ const PlanItem = struct {
     state: ItemState,
     local: ?[]const u8 = null, // present on conflict
     incoming: ?[]const u8 = null,
+    skippedChildren: ?struct {
+        reason: []const u8 = "The alias names different SSH endpoints. Rename the local server or use a different alias in the import file.",
+        memories: usize,
+        facts: usize,
+    } = null,
 };
 
 pub fn importCmd(ctx: *Cli.Ctx, raw_args: []const []const u8) !void {
@@ -257,12 +262,26 @@ pub fn importCmd(ctx: *Cli.Ctx, raw_args: []const []const u8) !void {
     if (document.v != doc_version)
         fatal("export version {d} not supported (this binary reads v{d})", .{ document.v, doc_version });
 
+    var selected_servers: std.StringArrayHashMapUnmanaged(*const ServerDoc) = .empty;
+    for (document.servers) |*incoming| {
+        if (only) |names| if (!contains(names, incoming.name)) continue;
+        const entry = try selected_servers.getOrPut(ctx.arena, incoming.name);
+        if (entry.found_existing) fatal("duplicate server alias '{s}' in import file", .{incoming.name});
+        entry.value_ptr.* = incoming;
+    }
+
     var store = try Cli.openStore(ctx, &parsed);
     defer store.close();
 
     var plan: std.ArrayList(PlanItem) = .empty;
     var applied: usize = 0;
     var skipped_conflicts: usize = 0;
+
+    // A concurrent server edit must not change the endpoint between the alias lookup and its child writes.
+    store.db.exec(if (dry_run) "BEGIN" else "BEGIN IMMEDIATE") catch |err| Cli.storeFatal(&store, err);
+    errdefer if (store.db.inTransaction()) {
+        store.db.exec("ROLLBACK") catch |err| std.log.err("import rollback failed: {t}", .{err});
+    };
 
     // Keys first: imported servers may reference them.
     for (document.keys) |key_doc| {
@@ -285,9 +304,7 @@ pub fn importCmd(ctx: *Cli.Ctx, raw_args: []const []const u8) !void {
         }
     }
 
-    for (document.servers) |incoming| {
-        if (only) |names| if (!contains(names, incoming.name)) continue;
-
+    for (selected_servers.values()) |incoming| {
         const existing = Store.servers.getByName(&store, ctx.arena, incoming.name) catch |err|
             Cli.storeFatal(&store, err);
 
@@ -297,10 +314,11 @@ pub fn importCmd(ctx: *Cli.Ctx, raw_args: []const []const u8) !void {
             const same = std.mem.eql(u8, local.host, incoming.host) and
                 local.port == incoming.port and
                 std.mem.eql(u8, local.username, incoming.username);
-            if (same) {
-                try plan.append(ctx.arena, .{ .server = incoming.name, .kind = "server", .id = "", .state = .identical });
-            } else {
-                const take_theirs = std.mem.eql(u8, strategy, "theirs");
+            if (!same) {
+                var server_memories: usize = 0;
+                for (incoming.memories) |m| if (m.session == null) {
+                    server_memories += 1;
+                };
                 try plan.append(ctx.arena, .{
                     .server = incoming.name,
                     .kind = "server",
@@ -308,16 +326,12 @@ pub fn importCmd(ctx: *Cli.Ctx, raw_args: []const []const u8) !void {
                     .state = .conflict,
                     .local = try std.fmt.allocPrint(ctx.arena, "{s}@{s}:{d}", .{ local.username, local.host, local.port }),
                     .incoming = try std.fmt.allocPrint(ctx.arena, "{s}@{s}:{d}", .{ incoming.username, incoming.host, incoming.port }),
+                    .skippedChildren = .{ .memories = server_memories, .facts = incoming.facts.len },
                 });
-                if (!dry_run and take_theirs) {
-                    Store.servers.update(&store, local.id, .{
-                        .host = incoming.host,
-                        .port = incoming.port,
-                        .username = incoming.username,
-                    }, ctx.now) catch |err| Cli.storeFatal(&store, err);
-                    applied += 1;
-                } else if (!take_theirs) skipped_conflicts += 1;
+                skipped_conflicts += 1;
+                continue;
             }
+            try plan.append(ctx.arena, .{ .server = incoming.name, .kind = "server", .id = "", .state = .identical });
         } else {
             try plan.append(ctx.arena, .{ .server = incoming.name, .kind = "server", .id = "", .state = .new });
             if (!dry_run) {
@@ -361,6 +375,7 @@ pub fn importCmd(ctx: *Cli.Ctx, raw_args: []const []const u8) !void {
         }
     }
 
+    store.db.exec("COMMIT") catch |err| Cli.storeFatal(&store, err);
     const conflicts = count(plan.items, .conflict);
     switch (ctx.out.format) {
         .json => try ctx.out.json(.{
@@ -386,16 +401,16 @@ pub fn importCmd(ctx: *Cli.Ctx, raw_args: []const []const u8) !void {
                 if (item.state == .conflict) {
                     try ctx.out.print("    local:    {s}\n    incoming: {s}\n", .{ item.local orelse "?", item.incoming orelse "?" });
                 }
+                if (item.skippedChildren) |skipped| {
+                    try ctx.out.print("    skipped {d} memories and {d} facts. {s}\n", .{ skipped.memories, skipped.facts, skipped.reason });
+                }
             }
             if (dry_run) {
-                try ctx.out.print("dry-run: {d} new, {d} identical, {d} conflicts. Re-run without --dry-run to apply additions; use --strategy ours|theirs for conflicts.\n", .{
+                try ctx.out.print("dry-run: {d} new, {d} identical, {d} conflicts.\n", .{
                     count(plan.items, .new), count(plan.items, .identical), conflicts,
                 });
             } else {
-                try ctx.out.print("applied {d} items; {d} conflicts {s}\n", .{
-                    applied,                                                                                                            conflicts,
-                    if (std.mem.eql(u8, strategy, "theirs")) "taken from import" else "kept local (use --strategy theirs to override)",
-                });
+                try ctx.out.print("applied {d} items; {d} conflicts skipped\n", .{ applied, skipped_conflicts });
             }
         },
     }

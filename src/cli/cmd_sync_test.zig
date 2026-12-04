@@ -517,13 +517,14 @@ test "gate: --dry-run records a read-only attempt, settles it, and bars nobody" 
     try probe.connecting();
     const probe_id = try h.arena.dupe(u8, probe.id());
 
-    const script = try cmd_sync.probeScript(h.arena, "/srv/logs");
+    const script = try cmd_sync.probeScript(h.arena, "/srv/logs", &.{});
+    const file_effects = try std.mem.replaceOwned(u8, h.arena, script, " >/dev/null 2>&1", "");
     // The probe counts and measures; it must not be able to write. Held here
     // because that is the whole reason a dry-run is read-only.
     var refused: usize = 0;
     for ([_][]const u8{ "tar", "rm ", "mkdir", ">", "touch" }) |verb| {
         refused += 1;
-        if (std.mem.indexOf(u8, script, verb) != null) {
+        if (std.mem.indexOf(u8, file_effects, verb) != null) {
             std.debug.print("\nthe pull dry-run probe contains `{s}`\n", .{verb});
             return error.DryRunProbeWrites;
         }
@@ -813,7 +814,7 @@ test "gate: the remote directory survives every script as one word" {
         try cmd_sync.unpackScript(arena, staged_tar, staged_md5, dir, true),
         try cmd_sync.unpackScript(arena, staged_tar, staged_md5, dir, false),
         try cmd_sync.archiveScript(arena, dir, "", staged_tar),
-        try cmd_sync.probeScript(arena, dir),
+        try cmd_sync.probeScript(arena, dir, &.{}),
     };
 
     var found_lines: usize = 0;

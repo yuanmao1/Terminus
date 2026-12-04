@@ -386,8 +386,7 @@ test "audit CLI accepts only closed check ids and never a free-form command" {
     try t.expectError(error.FreeFormCommand, plan(&parsed));
     parsed = try Args.parse(arena, &.{ "srv", "host", "--shell", "none" });
     try t.expectError(error.FreeFormCommand, plan(&parsed));
-    parsed = try Args.parse(arena, &.{ "srv", "host", "--sudo", "1" });
-    try t.expectError(error.FreeFormCommand, plan(&parsed));
+    try t.expectError(error.UnknownFlag, Args.parse(arena, &.{ "srv", "host", "--sudo", "1" }));
     parsed = try Args.parse(arena, &.{ "srv", "host", "--force" });
     try t.expectError(error.FreeFormCommand, plan(&parsed));
     parsed = try Args.parse(arena, &.{ "srv", "sh -c id" });

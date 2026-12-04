@@ -3,9 +3,8 @@
 //!
 //! **What is driven, and what is not.** There is no live server here — the test
 //! host's key lives only inside a database these tests may not touch, and a
-//! libssh2 channel cannot be stood up without one. So the daemon's *channel* is
-//! reviewed, not proven, and the one-line choice in `Server.runOn` between
-//! `Ssh.exec` and `Ssh.execRetained` is reviewed too.
+//! libssh2 channel cannot be stood up without one. The counted transport in
+//! `Server.zig` exercises both output modes without dialing a remote host.
 //!
 //! Everything else is driven for real, because the protocol needs no socket: a
 //! `std.Io.Writer` over a buffer and a `std.Io.Reader` over the bytes it
@@ -548,6 +547,35 @@ test "round trip and strictness" {
     // not all there, and `Client.roundTrip` has to tell those two apart.
     var short: std.Io.Reader = .fixed("00000010{\"v\":3}");
     try t.expectError(error.FrameIncomplete, protocol.readFrame(&short, arena));
+}
+
+test "SSH reuse key binds every endpoint, credential and pin field" {
+    const req: protocol.Request = .{
+        .v = protocol.version,
+        .op = .authorise,
+        .host = "example",
+        .port = 22,
+        .username = "user",
+        .auth = .{ .key = .{ .private = "private", .public = "public", .passphrase = "passphrase" } },
+        .trust = .{ .pins = &.{.{ .key_type = "rsa", .fingerprint = "A" }} },
+    };
+    var variants: [10]protocol.Request = @splat(req);
+    variants[0].host = "another";
+    variants[1].port = 23;
+    variants[2].username = "another";
+    variants[3].auth.key.private = "replacement";
+    variants[4].auth.key.public = null;
+    variants[5].auth.key.passphrase = null;
+    variants[6].auth = .{ .password = "private" };
+    variants[7].trust = .none;
+    variants[8].trust = .{ .pins = &.{.{ .key_type = "ecdsa", .fingerprint = "A" }} };
+    variants[9].trust = .{ .pins = &.{.{ .key_type = "rsa", .fingerprint = "B" }} };
+    const expected = req.connectionKey();
+    for (variants) |changed| try std.testing.expect(!std.meta.eql(expected, changed.connectionKey()));
+
+    var password = variants[6];
+    password.auth.password = "replacement";
+    try std.testing.expect(!std.meta.eql(variants[6].connectionKey(), password.connectionKey()));
 }
 
 // --- gate: bounded memory, the daemon's side ---------------------------------

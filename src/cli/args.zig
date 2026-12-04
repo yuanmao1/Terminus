@@ -3,16 +3,108 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-/// Flags that never consume a value.
-///
-/// A flag missing from this list is not a compile error and is invisible to any
-/// gate that calls a command's helpers directly: the parser falls through to
-/// `--flag <value>`, so the flag written last fails with "a flag is missing its
-/// value" and the flag written before another one silently eats it. Both were
-/// found by running the binary. `cmd_transfer_test` gates `--restart` and
-/// `--resume` against this list for that reason; a new boolean flag belongs
-/// here and in a gate, in the same commit.
-const bool_flags = [_][]const u8{ "json", "from-cursor", "no-enter", "raw", "no-daemon", "dry-run", "apply", "delete", "force", "stdin", "login", "append", "strict", "include-keys", "active", "discard-evidence", "from-log", "from-helper", "read-only", "show-script", "all", "restart", "resume", "no-clobber", "normalize-lf", "trust-on-first-use", "rotate", "revoke", "allow-helper-install", "allow-tmux-install", "detach", "follow", "mounts", "containers", "cleanup-candidates" };
+// The same names drive runtime parsing and compile-time checks on command handlers.
+const BooleanOption = enum {
+    active,
+    all,
+    @"allow-helper-install",
+    @"allow-tmux-install",
+    append,
+    apply,
+    @"cleanup-candidates",
+    containers,
+    delete,
+    detach,
+    @"discard-evidence",
+    @"dry-run",
+    follow,
+    force,
+    @"from-cursor",
+    @"from-helper",
+    @"from-log",
+    @"include-keys",
+    json,
+    login,
+    mounts,
+    @"no-clobber",
+    @"no-daemon",
+    @"no-enter",
+    @"normalize-lf",
+    raw,
+    @"read-only",
+    restart,
+    @"resume",
+    revoke,
+    rotate,
+    @"show-script",
+    stdin,
+    strict,
+    @"trust-on-first-use",
+};
+
+const ValueOption = enum {
+    @"argv-json",
+    attempt,
+    body,
+    by,
+    cmd,
+    @"cmd-file",
+    content,
+    @"content-file",
+    cursor,
+    cwd,
+    db,
+    exclude,
+    fingerprint,
+    @"for",
+    @"grace-ms",
+    host,
+    id,
+    index,
+    interpreter,
+    interval,
+    key,
+    @"key-type",
+    kind,
+    largest,
+    limit,
+    lines,
+    manifest,
+    max,
+    @"max-bytes",
+    mode,
+    name,
+    note,
+    @"observed-at",
+    offset,
+    only,
+    out,
+    override,
+    passphrase,
+    @"plan-sha",
+    port,
+    @"private-file",
+    @"public-file",
+    reason,
+    resolved,
+    script,
+    sha256,
+    shell,
+    @"stdin-file",
+    strategy,
+    tags,
+    timeout,
+    to,
+    user,
+    @"verify-cmd",
+    via,
+};
+
+comptime {
+    for (std.meta.fieldNames(BooleanOption)) |name| {
+        if (@hasField(ValueOption, name)) @compileError("ambiguous option: --" ++ name);
+    }
+}
 
 pub const Parsed = struct {
     positionals: []const []const u8,
@@ -21,11 +113,13 @@ pub const Parsed = struct {
     /// Arguments after a literal `--`, or null when absent.
     rest: ?[]const []const u8,
 
-    pub fn flag(p: *const Parsed, name: []const u8) ?[]const u8 {
+    pub fn flag(p: *const Parsed, comptime name: []const u8) ?[]const u8 {
+        if (!@hasField(ValueOption, name)) @compileError("expected a value option: --" ++ name);
         return p.flags.get(name);
     }
 
-    pub fn boolean(p: *const Parsed, name: []const u8) bool {
+    pub fn boolean(p: *const Parsed, comptime name: []const u8) bool {
+        if (!@hasField(BooleanOption, name)) @compileError("expected a boolean option: --" ++ name);
         return p.bools.contains(name);
     }
 
@@ -54,55 +148,134 @@ pub const Parsed = struct {
     }
 };
 
-pub const ParseError = error{
-    MissingFlagValue,
-    UnknownFlagSyntax,
-} || Allocator.Error;
+const OptionError = error{ MissingFlagValue, UnknownFlag, InvalidBoolean };
+pub const ParseError = OptionError || Allocator.Error;
+
+const Option = struct {
+    name: []const u8,
+    inline_value: ?[]const u8,
+
+    fn from(arg: []const u8) ?Option {
+        if (!std.mem.startsWith(u8, arg, "--") or arg.len == 2) return null;
+        const body = arg[2..];
+        if (std.mem.indexOfScalar(u8, body, '=')) |eq| {
+            return .{ .name = body[0..eq], .inline_value = body[eq + 1 ..] };
+        }
+        return .{ .name = body, .inline_value = null };
+    }
+
+    const Kind = enum { boolean, text };
+    const Value = union(Kind) { boolean: bool, text: []const u8 };
+
+    fn kind(opt: Option) ?Kind {
+        if (std.meta.stringToEnum(BooleanOption, opt.name) != null) return .boolean;
+        if (std.meta.stringToEnum(ValueOption, opt.name) != null) return .text;
+        return null;
+    }
+
+    fn read(opt: Option, args: []const []const u8, i: *usize) OptionError!Value {
+        const option_kind = opt.kind() orelse return error.UnknownFlag;
+        if (option_kind == .boolean) {
+            const value = opt.inline_value orelse return .{ .boolean = true };
+            if (std.mem.eql(u8, value, "true")) return .{ .boolean = true };
+            if (std.mem.eql(u8, value, "false")) return .{ .boolean = false };
+            return error.InvalidBoolean;
+        }
+        if (opt.inline_value) |value| return .{ .text = value };
+        if (i.* + 1 >= args.len) return error.MissingFlagValue;
+        const next = args[i.* + 1];
+        if (std.mem.eql(u8, next, "--")) return error.MissingFlagValue;
+        if (Option.from(next)) |other| {
+            if (other.kind() != null) return error.MissingFlagValue;
+        }
+        i.* += 1;
+        return .{ .text = next };
+    }
+};
 
 pub fn parse(arena: Allocator, args: []const []const u8) ParseError!Parsed {
-    var positionals: std.ArrayList([]const u8) = .empty;
-    var flags: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
-    var bools: std.StringArrayHashMapUnmanaged(void) = .empty;
-    var rest: ?[]const []const u8 = null;
+    var name: []const u8 = "";
+    return parseDiagnosed(arena, args, &name);
+}
 
+pub fn parseDiagnosed(arena: Allocator, args: []const []const u8, bad_name: *[]const u8) ParseError!Parsed {
+    var positionals: std.ArrayList([]const u8) = .empty;
+    var parsed: Parsed = .{ .positionals = &.{}, .flags = .empty, .bools = .empty, .rest = null };
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        if (std.mem.eql(u8, arg, "--")) {
-            rest = args[i + 1 ..];
+        if (std.mem.eql(u8, args[i], "--")) {
+            parsed.rest = args[i + 1 ..];
             break;
         }
-        if (std.mem.startsWith(u8, arg, "--")) {
-            const body = arg[2..];
-            if (body.len == 0) return error.UnknownFlagSyntax;
-            if (std.mem.indexOfScalar(u8, body, '=')) |eq| {
-                try flags.put(arena, body[0..eq], body[eq + 1 ..]);
-            } else if (isBoolFlag(body)) {
-                try bools.put(arena, body, {});
-            } else {
-                i += 1;
-                if (i >= args.len) return error.MissingFlagValue;
-                try flags.put(arena, body, args[i]);
-            }
-        } else {
-            try positionals.append(arena, arg);
+        const opt = Option.from(args[i]) orelse {
+            try positionals.append(arena, args[i]);
+            continue;
+        };
+        const value = opt.read(args, &i) catch |err| {
+            bad_name.* = opt.name;
+            return err;
+        };
+        switch (value) {
+            .text => |s| try parsed.flags.put(arena, opt.name, s),
+            .boolean => |enabled| {
+                if (enabled) try parsed.bools.put(arena, opt.name, {}) else _ = parsed.bools.swapRemove(opt.name);
+            },
         }
     }
-
-    return .{
-        .positionals = try positionals.toOwnedSlice(arena),
-        .flags = flags,
-        .bools = bools,
-        .rest = rest,
-    };
+    parsed.positionals = try positionals.toOwnedSlice(arena);
+    return parsed;
 }
 
-fn isBoolFlag(name: []const u8) bool {
-    for (bool_flags) |b| {
-        if (std.mem.eql(u8, name, b)) return true;
+pub const Globals = struct {
+    json: bool = false,
+    db: ?[]const u8 = null,
+
+    /// Command selection needs positionals first; global options may appear anywhere before `--`.
+    pub fn extract(globals: *Globals, arena: Allocator, args: []const []const u8, bad_name: *[]const u8) ParseError![]const []const u8 {
+        var remaining: std.ArrayList([]const u8) = .empty;
+        var failure: ?OptionError = null;
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            const start = i;
+            if (std.mem.eql(u8, args[i], "--")) {
+                try remaining.appendSlice(arena, args[i..]);
+                break;
+            }
+            const opt = Option.from(args[i]) orelse {
+                try remaining.append(arena, args[i]);
+                continue;
+            };
+            const is_json = std.mem.eql(u8, opt.name, "json");
+            const is_db = std.mem.eql(u8, opt.name, "db");
+            if (remaining.items.len == 0 and !is_json and !is_db) {
+                // Top-level aliases such as --version belong to the command dispatcher.
+                try remaining.append(arena, args[i]);
+                continue;
+            }
+            const value = opt.read(args, &i) catch |err| {
+                // A trailing --json must still select the diagnostic's output format.
+                if (failure == null) {
+                    failure = err;
+                    bad_name.* = opt.name;
+                }
+                continue;
+            };
+            if (is_json) {
+                globals.json = value.boolean;
+            } else if (is_db) {
+                if (value.text.len == 0 and failure == null) {
+                    failure = error.MissingFlagValue;
+                    bad_name.* = opt.name;
+                }
+                globals.db = value.text;
+            } else {
+                try remaining.appendSlice(arena, args[start .. i + 1]);
+            }
+        }
+        if (failure) |err| return err;
+        return remaining.toOwnedSlice(arena);
     }
-    return false;
-}
+};
 
 test parse {
     const t = std.testing;
@@ -144,98 +317,48 @@ test "trailing: --cmd, --, and bare positionals" {
     try t.expectEqual(null, try p.trailing(arena, 1));
 }
 
-test "gate: every boolean flag production code reads is registered, and every registration is read" {
+test "boolean assignments and unknown options are validated before dispatch" {
     const t = std.testing;
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // A boolean read that is not registered is always `false`, and the argument
-    // after the flag is eaten as that flag's value — so `--revoke --key-type X`
-    // silently becomes `revoke = "--key-type"` with `revoke` reading false. Three
-    // of `server pin`'s five actions shipped that way, and the comment above
-    // `bool_flags` had already said a new flag belongs "here and in a gate, in
-    // the same commit". The instruction was written down and still missed, so this
-    // holds the class rather than the three instances.
-    //
-    // A directory walk and not a registry of files: a new file in src/cli/ is
-    // covered without anybody remembering to add it.
-    var threaded: std.Io.Threaded = .init(t.allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
+    const enabled = try parse(arena, &.{ "backup.json", "--dry-run=true" });
+    try t.expect(enabled.boolean("dry-run"));
+    const disabled = try parse(arena, &.{ "--dry-run", "--dry-run=false", "backup.json" });
+    try t.expect(!disabled.boolean("dry-run"));
+    try t.expectEqualStrings("backup.json", disabled.positional(0).?);
+    var name: []const u8 = "";
+    try t.expectError(error.InvalidBoolean, parseDiagnosed(arena, &.{"--dry-run="}, &name));
+    try t.expectEqualStrings("dry-run", name);
+    try t.expectError(error.UnknownFlag, parseDiagnosed(arena, &.{ "--dry-rnu", "ignored" }, &name));
+    try t.expectEqualStrings("dry-rnu", name);
+    try t.expectError(error.MissingFlagValue, parseDiagnosed(arena, &.{ "--host", "--dry-run" }, &name));
+    try t.expectEqualStrings("host", name);
+    const literal = try parse(arena, &.{ "--content", "--example", "--note=--json" });
+    try t.expectEqualStrings("--example", literal.flag("content").?);
+    try t.expectEqualStrings("--json", literal.flag("note").?);
+}
 
-    var dir = try std.Io.Dir.cwd().openDir(io, "src/cli", .{ .iterate = true });
-    defer dir.close(io);
-
-    var read: std.StringArrayHashMapUnmanaged(void) = .empty;
-    var files: usize = 0;
-    var walker = try dir.walk(arena);
-    defer walker.deinit();
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.basename, ".zig")) continue;
-        // Tests are excluded on purpose: cmd_exec_test.zig asserts that the
-        // parser does NOT treat `stdin-file` as a boolean, precisely because
-        // `--stdin-file` takes a value and registering it would make the path it
-        // was given parse as a positional. A scan that included tests would
-        // demand the opposite of what that assertion proves.
-        //
-        // The flag name above is deliberately not written in the shape this scan
-        // looks for. The first version of this comment was, and the gate found its
-        // own text and reported `stdin-file` as an unregistered production read —
-        // the fourth time in this tree that a scanner has been confused by prose
-        // about scanning.
-        if (std.mem.indexOf(u8, entry.basename, "_test") != null) continue;
-        files += 1;
-        const body = try entry.dir.readFileAlloc(io, entry.basename, arena, .limited(1 << 23));
-        var at: usize = 0;
-        // Split inside the word, not at the quote. Splitting at the quote still
-        // leaves the searched-for sequence intact — the first literal's closing
-        // quote completes it — so the gate found itself a second time and reported
-        // ` ++ ` as an unregistered flag. Then it found itself a third time, in the
-        // comment that explained the second. Splitting mid-identifier is the only
-        // spelling that cannot match, and no prose here may spell the sequence out.
-        const needle = "bool" ++ "ean(\"";
-        while (std.mem.indexOfPos(u8, body, at, needle)) |hit| {
-            const start = hit + needle.len;
-            const end = std.mem.indexOfScalarPos(u8, body, start, '"') orelse break;
-            try read.put(arena, body[start..end], {});
-            at = end;
-        }
-    }
-
-    // The walk found files, so an empty scan cannot pass as agreement. This is the
-    // failure mode a source-scanning gate has: it finds nothing and says nothing
-    // is wrong.
-    try t.expect(files >= 15);
-    try t.expect(read.count() >= 20);
-
-    for (read.keys()) |name| {
-        if (!isBoolFlag(name)) {
-            std.debug.print(
-                \\
-                \\production code asks the parser for the boolean "{s}", but "{s}" is not in
-                \\`bool_flags`, so that read is always false and the argument after
-                \\the flag is consumed as its value. Add it to the list.
-                \\
-            , .{ name, name });
-            return error.BooleanFlagNotRegistered;
-        }
-    }
-
-    // And the reverse, because a registration nothing reads means the flag was
-    // renamed or dropped while the parser kept treating the old spelling as a
-    // boolean — which silently changes how the next argument is read.
-    for (bool_flags) |name| {
-        if (read.get(name) == null) {
-            std.debug.print(
-                \\
-                \\"{s}" is registered in `bool_flags` but no production file reads
-                \\that boolean. Either it was renamed and the old spelling is
-                \\still swallowing arguments, or it is dead and should go.
-                \\
-            , .{name});
-            return error.RegisteredBooleanFlagNeverRead;
-        }
-    }
+test "global extraction preserves command values and the passthrough boundary" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var globals: Globals = .{};
+    var name: []const u8 = "";
+    const args = try globals.extract(arena, &.{
+        "--db", "a.db", "exec", "box", "--cmd=--json", "--json=true", "--db=b.db", "--", "--db", "--json=false", "--unknown",
+    }, &name);
+    try t.expect(globals.json);
+    try t.expectEqualStrings("b.db", globals.db.?);
+    try t.expectEqualDeep(@as([]const []const u8, &.{ "exec", "box", "--cmd=--json", "--", "--db", "--json=false", "--unknown" }), args);
+    const version = try globals.extract(arena, &.{ "--json=false", "--version" }, &name);
+    try t.expect(!globals.json);
+    try t.expectEqualStrings("--version", version[0]);
+    try t.expectError(error.UnknownFlag, globals.extract(arena, &.{ "import", "a.json", "--dry-rnu=true", "--json" }, &name));
+    try t.expect(globals.json);
+    try t.expectEqualStrings("dry-rnu", name);
+    try t.expectError(error.MissingFlagValue, globals.extract(arena, &.{ "version", "--db=" }, &name));
+    try t.expectEqualStrings("db", name);
 }

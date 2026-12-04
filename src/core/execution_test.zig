@@ -192,13 +192,44 @@ fn completeHelperOutput(arena: std.mem.Allocator, stdout: []const u8, stderr: []
     std.mem.writeInt(i64, started[8..16], 4242, .little);
     std.mem.writeInt(u64, started[16..24], 99, .little);
     try helperFrame(arena, 0x81, &started, &out);
-    try helperFrame(arena, 0x82, stdout, &out);
-    try helperFrame(arena, 0x83, stderr, &out);
+    var offset: usize = 0;
+    const wire = supervisor.wire;
+    while (offset < @max(stdout.len, stderr.len)) : (offset += wire.pump_bytes) {
+        if (offset < stdout.len)
+            try helperFrame(arena, wire.Kind.stdout, stdout[offset..@min(offset + wire.pump_bytes, stdout.len)], &out);
+        if (offset < stderr.len)
+            try helperFrame(arena, wire.Kind.stderr, stderr[offset..@min(offset + wire.pump_bytes, stderr.len)], &out);
+    }
     var ended: [5]u8 = undefined;
     ended[0] = 0;
     std.mem.writeInt(i32, ended[1..5], code, .little);
     try helperFrame(arena, 0x84, &ended, &out);
     return out.items;
+}
+
+test "live state and process identity roll back when the receipt cannot be written" {
+    const t = std.testing;
+    var h = try Harness.init(t.allocator, "live_observation");
+    defer h.deinit();
+    var exec = (try h.begin(.{})).ready;
+    defer exec.deinit();
+    const reject_receipt =
+        \\CREATE TEMP TRIGGER reject_receipt BEFORE INSERT ON operation_events
+        \\BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END;
+    ;
+    try h.store.db.exec(reject_receipt);
+    try t.expectError(error.Constraint, exec.connecting());
+    try t.expectEqual(.created, exec.status);
+    try t.expectEqual(.created, (try h.operationOf(exec.id())).status);
+    try h.store.db.exec("DROP TRIGGER reject_receipt");
+    try exec.connecting();
+    try mustSubmit(&exec);
+    try h.store.db.exec(reject_receipt);
+    try t.expectError(error.Constraint, exec.remoteStarted(.{ .pid = 7 }));
+    try t.expectEqual(.submitted, exec.status);
+    try t.expectEqual(.submitted, (try h.operationOf(exec.id())).status);
+    try h.store.db.exec("DROP TRIGGER reject_receipt");
+    try exec.remoteStarted(.{ .pid = 7 });
 }
 
 test "M2 gate: disconnect before submission is a proven failure" {
@@ -379,6 +410,8 @@ test "M2 gate: a clean run records identity and the real exit code" {
         .{ .reply = .{ .exit_code = 3, .stdout = stdout, .stderr = "" } },
     });
     const outcome = try mustRun(&exec, scripted.executor(), "false");
+    try t.expect(scripted.input_ended);
+    try t.expectEqual(@as(usize, 0), scripted.offers);
 
     try t.expectEqual(op_state.Status.failed, outcome.status);
     try t.expectEqual(@as(i32, 3), outcome.exit_code.?);
@@ -433,6 +466,74 @@ test "G5 gate: runCommand drives the embedded helper protocol when capability se
     try t.expectEqual(@as(i64, 4242), terminal.remote_pid.?);
     try t.expectEqual(@as(i64, 11), terminal.stdout_bytes.?);
     try t.expectEqual(@as(i64, 7), terminal.stderr_bytes.?);
+}
+
+test "helper output over both ceilings retains the exit frame and each stream's evidence" {
+    const t = std.testing;
+    const ssh = @import("ssh/Client.zig");
+    const digest = @import("digest.zig");
+    var h = try Harness.init(t.allocator, "helper_both_ceilings");
+    defer h.deinit();
+    var exec = (try h.begin(.{ .capability = supervisor.helper_capability })).ready;
+    defer exec.deinit();
+    try exec.connecting();
+
+    const ceiling = ssh.output_ceiling;
+    const stdout = try h.arena.alloc(u8, 2 * ceiling.total());
+    const stderr = try h.arena.alloc(u8, ceiling.total() + 31);
+    for (stdout, 0..) |*b, i| b.* = @truncate(i / 257);
+    for (stderr, 0..) |*b, i| b.* = @truncate(1 + i / 193);
+    const wire = try completeHelperOutput(h.arena, stdout, stderr, 7);
+    var script = Scripted.init(h.arena, &.{.{ .reply = .{ .exit_code = 0, .stdout = wire, .stderr = "" } }});
+    script.reads_of = supervisor.wire.pump_bytes - 2;
+    const result = try mustRun(&exec, script.executor(), "produce output");
+    const terminal = try h.terminalRow(exec.id());
+    try t.expectEqual(op_state.Status.failed, result.status);
+    try t.expectEqual(@as(i32, 7), result.exit_code.?);
+    try t.expectEqual(@as(i64, 7), terminal.exit_code.?);
+    try t.expectEqual(@as(i64, 4242), terminal.remote_pid.?);
+    try t.expectEqual(@as(i64, 4242), terminal.remote_pgid.?);
+    try t.expectEqualStrings("99", terminal.remote_start_token.?);
+
+    const evidence = result.output.?;
+    inline for (.{ "stdout", "stderr" }, .{ stdout, stderr }) |name, original| {
+        const retained = @field(result, name);
+        const stream = @field(evidence, name);
+        try t.expect(retained.len <= ceiling.total() + ssh.gap_line_max);
+        try t.expectEqualSlices(u8, original[0..ceiling.head], retained[0..ceiling.head]);
+        try t.expectEqualSlices(u8, original[original.len - ceiling.tail ..], retained[retained.len - ceiling.tail ..]);
+        try t.expect(std.mem.indexOf(u8, retained[ceiling.head .. retained.len - ceiling.tail], ssh.gap_marker) != null);
+        try t.expect(stream.truncated);
+        try t.expectEqual(original.len, stream.bytes);
+        const hash = try digest.hexAlloc(h.arena, original);
+        try t.expectEqualStrings(hash, &stream.sha256);
+        try t.expectEqualStrings(hash, @field(terminal, name ++ "_sha256").?);
+        try t.expectEqual(@as(i64, @intCast(original.len)), @field(terminal, name ++ "_bytes").?);
+        try t.expect(@field(terminal, name ++ "_truncated").?);
+    }
+}
+
+test "helper integrity refusal requires an empty reply even when the exit frame is incomplete" {
+    const t = std.testing;
+    inline for (.{ false, true }) |partial| {
+        var h = try Harness.init(t.allocator, "helper_missing_exit_frame");
+        defer h.deinit();
+        var exec = (try h.begin(.{ .capability = supervisor.helper_capability })).ready;
+        defer exec.deinit();
+        try exec.connecting();
+        const reply = try completeHelperOutput(h.arena, "hello", "", 0);
+        const bytes = if (partial) reply[0 .. reply.len - 1] else reply[0..0];
+        var script = Scripted.init(h.arena, &.{.{ .reply = .{ .exit_code = 126, .stdout = bytes, .stderr = "" } }});
+        script.reads_of = 2;
+        const result = try mustRun(&exec, script.executor(), "example");
+        if (partial) {
+            try t.expectEqual(op_state.Status.indeterminate, result.status);
+            try t.expectEqual(null, result.exit_code);
+        } else {
+            try t.expectEqual(op_state.Status.failed, result.status);
+            try t.expectEqual(@as(i32, 126), result.exit_code.?);
+        }
+    }
 }
 
 test "M2 gate: the capability of the supervisor is on the record" {

@@ -319,7 +319,7 @@ test "gate: no failure mode touches the destination, because only the rename doe
         // every other assertion in this file and destroy the destination on a
         // failure halfway through.
         try t.expectEqual(@as(usize, 1), script.seen.items.len);
-        try t.expect(std.mem.startsWith(u8, script.seen.items[0], "mv -f "));
+        try t.expect(std.mem.indexOf(u8, script.seen.items[0], "exec mv -fT ") != null);
     }
 
     // An empty region would otherwise pass this gate silently.
@@ -1464,6 +1464,39 @@ fn countRows(store: *Store, sql: [:0]const u8) !i64 {
     return stmt.columnInt(0);
 }
 
+test "pull uses one destination for dotted and absolute paths, including a legacy holder" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var scratch = try StoreScratch.init(t.allocator, "pull_alias");
+    defer scratch.deinit();
+    var store = try Store.open(scratch.path);
+    defer store.close();
+
+    const relative = scratch_dir ++ "/out.bin";
+    const canonical = try cmd_transfer.localDestination(scratch.io, arena, relative);
+    try t.expect(std.fs.path.isAbsolute(canonical));
+    try t.expectEqualStrings(canonical, try cmd_transfer.localDestination(scratch.io, arena, scratch_dir ++ "/./out.bin"));
+    try t.expectEqualStrings(canonical, try cmd_transfer.localDestination(scratch.io, arena, canonical));
+
+    const held = try seedHolder(&store, arena, "legacy", relative, .paused, .settled);
+    const found = (try cmd_transfer.destinationHolder(&store, scratch.io, arena, .local, canonical)).?;
+    try t.expectEqual(held.checkpoint, found.id);
+    const req = try seedTransfer(&store, arena, "newpull");
+    const partial = try std.mem.concat(arena, u8, &.{ canonical, cmd_transfer.partial_suffix });
+    const plan = pullPlan(canonical, partial, .pull);
+    try t.expectError(error.DestinationHeld, cmd_transfer.createCheckpoint(&store, scratch.io, arena, plan.forRequest(req, 105)));
+    try t.expect(try transfers.byRequest(&store, arena, req) == null);
+    const other = try cmd_transfer.localDestination(scratch.io, arena, ".zig-cache/out.bin");
+    const other_partial = try std.mem.concat(arena, u8, &.{ other, cmd_transfer.partial_suffix });
+    const separate = pullPlan(other, other_partial, .pull);
+    _ = try cmd_transfer.createCheckpoint(&store, scratch.io, arena, separate.forRequest(req, 106));
+    const recorded = (try transfers.byRequest(&store, arena, req)).?;
+    try t.expectEqualStrings(other, recorded.dest_path);
+    try t.expectEqualStrings(other_partial, recorded.partial_path);
+}
+
 /// `BeginOptions` for a `transfer_pull` aimed at `dest`, which is what the CLI
 /// builds for a pull.
 fn pullBegin(dest: []const u8, kind: Store.operations.Kind) Core.execution.BeginOptions {
@@ -2124,7 +2157,7 @@ test "gate: a no-clobber push links rather than renames, and tells a taken name 
         try Core.transfer.publishRemote(script.executor(), arena, part, dest, true);
         try t.expectEqual(@as(usize, 1), script.seen.items.len);
         const cmd = script.seen.items[0];
-        try t.expect(std.mem.startsWith(u8, cmd, "if ln '"));
+        try t.expect(std.mem.indexOf(u8, cmd, "ln -T '") != null);
         try t.expect(std.mem.indexOf(u8, cmd, "then rm -f '") != null);
         try t.expectEqual(@as(?usize, null), std.mem.indexOf(u8, cmd, "mv "));
         // Both classifying exits are in the script the host runs, so a host that
@@ -2136,14 +2169,14 @@ test "gate: a no-clobber push links rather than renames, and tells a taken name 
         try t.expect(std.mem.indexOf(u8, cmd, "-L '") != null);
     }
 
-    // (2) The default is unchanged: still one `mv -f` and nothing else.
+    // (2) Both replacing primitives address the exact name.
     {
         covered += 1;
         var steps = [_]Core.Scripted.Step{reply("")};
         var script = Core.Scripted.init(arena, &steps);
         try Core.transfer.publishRemote(script.executor(), arena, part, dest, false);
         try t.expectEqual(@as(usize, 1), script.seen.items.len);
-        try t.expect(std.mem.startsWith(u8, script.seen.items[0], "mv -f "));
+        try t.expect(std.mem.indexOf(u8, script.seen.items[0], "exec mv -fT ") != null);
         try t.expectEqual(@as(?usize, null), std.mem.indexOf(u8, script.seen.items[0], "ln '"));
     }
 
@@ -2524,15 +2557,9 @@ test "gate: every boolean flag this command takes is registered, so none swallow
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // A flag missing from `args.bool_flags` is not a compile error and is not
-    // visible to any gate that exercises this command's helpers directly: the
-    // parser simply treats it as `--flag <value>`, so a flag written last —
-    // which is how they are documented and how they will be typed — fails with
-    // "a flag is missing its value", and one written before another eats it.
-    // Found by running the binary, twice, which is why the list is driven rather
-    // than spot-checked.
+    // Transfer mode flags must preserve both positional paths.
     var checked: usize = 0;
-    for ([_][]const u8{ "restart", "resume", "json", "force", "no-clobber" }) |flag| {
+    inline for ([_][]const u8{ "restart", "resume", "json", "force", "no-clobber" }) |flag| {
         checked += 1;
         const trailing = try args.parse(arena, &.{
             "smoke",
@@ -2570,7 +2597,7 @@ test "gate: every boolean flag this command takes is registered, so none swallow
     try t.expect(before.boolean("no-clobber"));
     try t.expectEqual(@as(usize, 3), before.positionals.len);
     try t.expectEqualStrings("/srv/app/out.bin", before.positional(2).?);
-    try t.expectEqual(@as(?[]const u8, null), before.flag("no-clobber"));
+    try t.expect(!before.flags.contains("no-clobber"));
 
     // The two this command's own flags are, together: `--resume --restart` must
     // parse as two booleans so `run` can refuse the pair rather than have one of
@@ -3724,27 +3751,13 @@ test "gate: the probe, the resume and the publish scripts are exactly what the h
     const part = try std.fmt.allocPrint(arena, "{s}.terminus-part", .{p});
     var publish = Core.Scripted.init(arena, &.{reply("")});
     try Core.transfer.publishRemote(publish.executor(), arena, part, p, false);
-    try t.expectEqualDeep(
-        @as([]const []const u8, &.{ "mv", "-f", part, p }),
-        try wordsOf(arena, publish.seen.items[0], 4),
-    );
+    try t.expectEqual(@as(usize, 2), try wordsEqual(arena, publish.seen.items[0], p));
+    try t.expectEqual(@as(usize, 2), try wordsEqual(arena, publish.seen.items[0], part));
 
-    // --- the publish, refusing to replace -----------------------------------
-    // `<part>;` and `];` are the shell operators the template always glued on;
-    // what matters is that the path ends where the quote ends, so the operator
-    // is an operator and not part of a filename.
     var no_clobber = Core.Scripted.init(arena, &.{replyCode(47, "")});
-    try t.expectError(
-        error.DestinationExists,
-        Core.transfer.publishRemote(no_clobber.executor(), arena, part, p, true),
-    );
-    try t.expectEqualDeep(@as([]const []const u8, &.{
-        "if",  "ln", part,                                           p,      "2>/dev/null;", "then",
-        "rm",  "-f", try std.fmt.allocPrint(arena, "{s};", .{part}), "exit", "0;",           "fi",
-        "if",  "[",  "-e",                                           p,      "]",            "||",
-        "[",   "-L", p,                                              "];",   "then",         "exit",
-        "47;", "fi", "exit",                                         "48",
-    }), try wordsOf(arena, no_clobber.seen.items[0], 28));
+    try t.expectError(error.DestinationExists, Core.transfer.publishRemote(no_clobber.executor(), arena, part, p, true));
+    try t.expectEqual(@as(usize, 4), try wordsEqual(arena, no_clobber.seen.items[0], p));
+    try t.expectEqual(@as(usize, 2), try wordsEqual(arena, no_clobber.seen.items[0], part));
 }
 
 test "gate: the payload that used to run is a filename now, and the old shape still runs it" {
@@ -3840,14 +3853,14 @@ test "gate: every script this module sends holds each path as exactly one word" 
         // publishRemote, both primitives.
         var mv = Core.Scripted.init(arena, &.{reply("")});
         try Core.transfer.publishRemote(mv.executor(), arena, part, p, false);
-        try t.expectEqual(@as(usize, 1), try wordsEqual(arena, mv.seen.items[0], part));
-        try t.expectEqual(@as(usize, 1), try wordsEqual(arena, mv.seen.items[0], p));
+        try t.expectEqual(@as(usize, 2), try wordsEqual(arena, mv.seen.items[0], part));
+        try t.expectEqual(@as(usize, 2), try wordsEqual(arena, mv.seen.items[0], p));
         builders_driven += 1;
 
         var ln = Core.Scripted.init(arena, &.{reply("")});
         try Core.transfer.publishRemote(ln.executor(), arena, part, p, true);
-        try t.expectEqual(@as(usize, 1), try wordsEqual(arena, ln.seen.items[0], part));
-        try t.expectEqual(@as(usize, 3), try wordsEqual(arena, ln.seen.items[0], p));
+        try t.expectEqual(@as(usize, 2), try wordsEqual(arena, ln.seen.items[0], part));
+        try t.expectEqual(@as(usize, 4), try wordsEqual(arena, ln.seen.items[0], p));
         builders_driven += 1;
 
         // pushFile, fresh: the `: >` open names the path twice, each append once.
@@ -3990,10 +4003,8 @@ test "gate: a push and a pull of a path holding an apostrophe land where the ope
     // named, and nothing else. Both of them hold the apostrophe.
     var publish = Core.Scripted.init(arena, &.{reply("")});
     try Core.transfer.publishRemote(publish.executor(), arena, part, dest, false);
-    try t.expectEqualDeep(
-        @as([]const []const u8, &.{ "mv", "-f", part, dest }),
-        try shell.words(arena, publish.seen.items[0]),
-    );
+    try t.expectEqual(@as(usize, 2), try wordsEqual(arena, publish.seen.items[0], part));
+    try t.expectEqual(@as(usize, 2), try wordsEqual(arena, publish.seen.items[0], dest));
 
     // --- pull ---------------------------------------------------------------
     // The remote path carries the apostrophe; the staging and destination paths

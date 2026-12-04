@@ -177,6 +177,18 @@ test "gate: every byte value survives the input channel unchanged" {
     try t.expectEqual(@as(usize, 1), recorder.ends);
 }
 
+test "noninteractive exec without input sends EOF once and reports a rejected EOF" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |refuse_end| {
+        var recorder: Recorder = .{ .gpa = t.allocator, .refuse_end = refuse_end };
+        defer recorder.deinit();
+        const result = Ssh.sendInput(null, recorder.sink());
+        if (refuse_end) try t.expectError(error.InputEofNotSent, result) else try result;
+        try t.expectEqual(@as(usize, 1), recorder.ends);
+        try t.expectEqual(@as(usize, 0), recorder.offers);
+    }
+}
+
 test "gate: a short write is normal traffic and the rest is offered again" {
     const t = std.testing;
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
@@ -1337,20 +1349,9 @@ test "gate: every boolean flag exec takes is registered, so none swallows the ne
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // A flag missing from `args.bool_flags` is not a compile error and is
-    // invisible to any gate that calls this command's helpers directly: the
-    // parser falls through to `--flag <value>`, so the flag written last fails
-    // with "a flag is missing its value" and one written before another
-    // silently eats it. `--restart`, `--resume` and `--no-clobber` each shipped
-    // that way and each was found by running the binary.
-    //
-    // Driven from a list of this command's own booleans rather than asserted
-    // against `bool_flags` itself: the contents of that array are every
-    // command's business and a gate over them fails on the next flag anybody
-    // adds, while what this command needs to know is only that *its* flags
-    // parse as booleans.
+    // Exercise argument boundaries in the order this command documents.
     var checked: usize = 0;
-    for ([_][]const u8{
+    inline for ([_][]const u8{
         "json",  "login", "strict",    "read-only",
         "force", "stdin", "no-daemon", "normalize-lf",
     }) |flag| {
@@ -1361,7 +1362,7 @@ test "gate: every boolean flag exec takes is registered, so none swallows the ne
         });
         try t.expect(alone.boolean(flag));
         try t.expectEqual(@as(usize, 1), alone.positionals.len);
-        try t.expectEqual(@as(?[]const u8, null), alone.flag(flag));
+        try t.expect(!alone.flags.contains(flag));
 
         // And it consumes nothing when something does follow it.
         const followed = try args.parse(arena, &.{
@@ -1377,32 +1378,22 @@ test "gate: every boolean flag exec takes is registered, so none swallows the ne
     // an empty region.
     try t.expectEqual(@as(usize, 8), checked);
 
-    // The sharpest form of the bug, with the flag added last. `--normalize-lf`
-    // written before the command would, unregistered, eat `--cmd` as its value
-    // — so the command text would go missing and `exec` would refuse a command
-    // the operator did supply. Both halves are asserted, because the flag count
-    // alone passes if the parser drops the argument instead of consuming it.
+    // Normalization must leave the following command and its value intact.
     const before = try args.parse(arena, &.{ "box", "--normalize-lf", "--cmd", "uname -a" });
     try t.expect(before.boolean("normalize-lf"));
     try t.expectEqualStrings("uname -a", before.flag("cmd").?);
     try t.expectEqual(@as(usize, 1), before.positionals.len);
-    try t.expectEqual(@as(?[]const u8, null), before.flag("normalize-lf"));
+    try t.expect(!before.flags.contains("normalize-lf"));
 
-    // `--stdin-file` is the other half of the same rule from the other side: it
-    // takes a value, so it must *not* be registered, or the path it was given
-    // would be parsed as a positional and read as part of the command.
+    // The input path must not leak into the remote command's positionals.
     const with_path = try args.parse(arena, &.{ "box", "--stdin-file", "./payload.bin", "--cmd", "cat" });
     try t.expectEqualStrings("./payload.bin", with_path.flag("stdin-file").?);
-    try t.expect(!with_path.boolean("stdin-file"));
+    try t.expect(!with_path.bools.contains("stdin-file"));
     try t.expectEqual(@as(usize, 1), with_path.positionals.len);
 
-    // The two flags this release adds are both value-taking, so both belong on
-    // that side of the rule. Registering one would be the same bug read
-    // backwards: `--shell` would stop consuming `bash`, `bash` would become a
-    // positional, and `trailing` would send it as the command — a run that
-    // executes the name of a shell.
+    // A shell name or JSON value leaking into positionals would change the command.
     var valued: usize = 0;
-    for ([_]struct { flag: []const u8, value: []const u8 }{
+    inline for ([_]struct { flag: []const u8, value: []const u8 }{
         .{ .flag = "shell", .value = "none" },
         .{ .flag = "argv-json", .value = "[\"ls\",\"-la\"]" },
     }) |pair| {
@@ -1413,23 +1404,9 @@ test "gate: every boolean flag exec takes is registered, so none swallows the ne
             pair.value,
             "--json",
         });
-        // Asserted before it is read, so a flag that was registered as a
-        // boolean reports *that* rather than panicking on a null: with
-        // `--shell` in `bool_flags` the value stops being consumed, `none`
-        // becomes a positional, and `trailing` sends the name of a shell as the
-        // command.
-        const got = parsed.flag(pair.flag) orelse {
-            std.debug.print(
-                \\
-                \\--{s} did not take its value: it is registered in `args.bool_flags`,
-                \\so `{s}` became a positional and the trailing-command reader will send
-                \\it as the command.
-                \\
-            , .{ pair.flag, pair.value });
-            return error.ValueFlagRegisteredAsBoolean;
-        };
+        const got = parsed.flag(pair.flag) orelse return error.MissingFlagValue;
         try t.expectEqualStrings(pair.value, got);
-        try t.expect(!parsed.boolean(pair.flag));
+        try t.expect(!parsed.bools.contains(pair.flag));
         try t.expect(parsed.boolean("json"));
         // One positional: the target. The value did not become a second one.
         try t.expectEqual(@as(usize, 1), parsed.positionals.len);

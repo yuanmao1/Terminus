@@ -88,11 +88,9 @@ pub fn acquire(
                 // `indeterminate` — blocks the scope, so a single wrong pin made a
                 // server refuse every later command until somebody reconciled an
                 // attempt that had never run.
-                if (client.authorise()) |refusal| {
-                    client.deinit();
-                    return .{ .refused = refusal };
-                }
-                return .{ .ok = client };
+                const result = client.authorise();
+                if (result != .ok) client.deinit();
+                return result;
             },
             // Spawning past it is impossible and stopping it is impossible; the
             // operator is the only one who can clear it. See the file header.
@@ -100,20 +98,13 @@ pub fn acquire(
                 client.deinit();
                 return .{ .unavailable = reason };
             },
-            // Connected, then the conversation broke for a reason that is not a
-            // version. Best-effort stop, then use direct SSH below.
-            .broken => {
-                client.stop() catch {};
-                client.deinit();
-            },
+            .broken => client.deinit(),
         }
     }
 
     // A detached daemon spawned from this same Windows process can bind its Unix
-    // socket and then wedge the parent's first SSH connection for minutes. A
-    // missing pool is an optimization miss, not a reason to delay the command:
-    // fall back immediately. Operators who want pooling can keep `daemon run`
-    // under their process supervisor; an already-running daemon is still used.
+    // socket and then wedge the parent's first SSH connection for minutes.
+    // Use direct SSH immediately when the optional local daemon is absent.
     return .{ .unavailable = "daemon is not running; used direct SSH immediately" };
 }
 
@@ -267,27 +258,17 @@ fn handshake(client: *DaemonClient) Handshake {
     };
 }
 
-/// Asks the daemon to open the session this client's authority permits, and
-/// returns its refusal if it will not.
-///
-/// `null` means authorised. The request carries the same host, auth and trust the
-/// exec will, so what is checked here is what will be used — the daemon keys its
-/// pool on exactly those, so the session this validates is the session that runs
-/// the command.
-///
-/// A skew or a broken conversation is deliberately *not* a refusal: those mean the
-/// daemon is unusable, and the caller's existing fallback to direct SSH is the
-/// right answer for them.
-fn authorise(client: *DaemonClient) ?[]const u8 {
+/// Only an acknowledgement permits handing the socket to the executor.
+fn authorise(client: *DaemonClient) AcquireResult {
     var request = client.request;
     request.op = .authorise;
     return switch (client.roundTrip(client.arena, request)) {
         .reply => |response| if (response.ok)
-            null
+            .{ .ok = client.* }
         else
-            client.arena.dupe(u8, response.@"error" orelse "the daemon refused to open a session") catch
-                "the daemon refused to open a session",
-        .skew, .broken => null,
+            .{ .refused = response.@"error" orelse "the daemon refused to open a session" },
+        .skew => |peer| .{ .unavailable = skewReason(client.arena, peer) },
+        .broken => .{ .unavailable = "daemon connection lost during SSH authorisation" },
     };
 }
 
@@ -303,7 +284,7 @@ fn skewReason(arena: std.mem.Allocator, peer: ?u32) []const u8 {
 
 pub fn stop(client: *DaemonClient) !void {
     switch (client.roundTrip(client.arena, protocol.Request{ .v = protocol.version, .op = .stop })) {
-        .reply => {},
+        .reply => |response| if (!response.ok) return error.StopFailed,
         .skew, .broken => return error.StopFailed,
     }
 }
@@ -348,13 +329,50 @@ fn connectTo(io: std.Io, path: []const u8) ?std.Io.net.Stream {
 }
 
 /// One-shot stop for `terminus daemon stop`; returns true if acknowledged.
-pub fn stopDaemon(io: std.Io, arena: std.mem.Allocator, environ: *std.process.Environ.Map) bool {
-    const path = Server.socketPath(arena, environ) catch return false;
-    const stream = connectTo(io, path) orelse return false;
+pub fn stopDaemon(io: std.Io, arena: std.mem.Allocator, environ: *std.process.Environ.Map) !bool {
+    const path = try Server.socketPath(arena, environ);
+    return stopBefore(io, arena, path, .fromSeconds(3));
+}
+
+const StopError = error{ StopFailed, DaemonSocketUnreadable, DaemonSocketUnreachable };
+
+fn stopBefore(io: std.Io, arena: std.mem.Allocator, path: []const u8, timeout: std.Io.Duration) !bool {
+    const Result = union(enum) { stop: StopError!bool, timer: std.Io.Cancelable!void };
+    var buffer: [2]Result = undefined;
+    var race: std.Io.Select(Result) = .init(io, &buffer);
+    defer race.cancelDiscard();
+    try race.concurrent(.stop, requestStop, .{ io, arena, path });
+    try race.concurrent(.timer, std.Io.sleep, .{ io, timeout, .awake });
+    return switch (try race.await()) {
+        .stop => |result| result,
+        .timer => |slept| if (slept) |_| error.DaemonStopTimedOut else |err| err,
+    };
+}
+
+fn requestStop(io: std.Io, arena: std.mem.Allocator, path: []const u8) StopError!bool {
+    std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return error.DaemonSocketUnreadable,
+    };
+    const address = std.Io.net.UnixAddress.init(path) catch return error.DaemonSocketUnreachable;
+    const stream = address.connect(io) catch return error.DaemonSocketUnreachable;
     var client: DaemonClient = .{ .io = io, .arena = arena, .stream = stream, .request = undefined };
     defer client.deinit();
-    client.stop() catch return false;
+    try client.stop();
     return true;
+}
+
+test "graceful daemon stop times out on a silent local socket" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const path = try std.fs.path.join(arena.allocator(), &.{ ".zig-cache", "tmp", &tmp.sub_path, "daemon.sock" });
+    const address = try std.Io.net.UnixAddress.init(path);
+    var listener = try address.listen(t.io, .{});
+    defer listener.deinit(t.io);
+    try t.expectError(error.DaemonStopTimedOut, stopBefore(t.io, arena.allocator(), path, .fromMilliseconds(100)));
 }
 
 /// One-shot ping for `terminus daemon status`; returns the pid or null.
@@ -367,66 +385,25 @@ pub fn pingDaemon(io: std.Io, arena: std.mem.Allocator, environ: *std.process.En
 }
 
 pub const ForceKill = struct {
-    /// A daemon process was found and terminated.
     killed: bool,
-    /// The pid that was targeted (from the pidfile), if any.
     pid: ?u32,
 };
 
-/// Hard-restart path for a wedged daemon whose socket no longer responds:
-/// read the pidfile and terminate that process directly (bypassing the
-/// hung socket protocol), then delete the stale socket + pid files so the
-/// an explicit restart can launch a clean daemon. Best-effort — a graceful
-/// `stop` should be tried first; this is the sledgehammer.
-pub fn forceKillDaemon(io: std.Io, arena: std.mem.Allocator, environ: *std.process.Environ.Map) ForceKill {
-    // Try a graceful stop first so a *responsive* daemon exits cleanly and
-    // removes its own files; only fall through to killing by pid if it's
-    // truly wedged.
-    _ = stopDaemon(io, arena, environ);
-
-    const pid = readPidFile(io, arena, environ);
-    var killed = false;
-    if (pid) |p| killed = terminatePid(p);
-
-    // Whether or not a process was killed, clear the stale artifacts so the
-    // an explicit start/restart can bind fresh.
-    if (Server.socketPath(arena, environ)) |sock| std.Io.Dir.cwd().deleteFile(io, sock) catch {} else |_| {}
-    if (Server.pidFilePath(arena, environ)) |pf| std.Io.Dir.cwd().deleteFile(io, pf) catch {} else |_| {}
-
-    return .{ .killed = killed, .pid = pid };
+/// A wedged peer may never acknowledge a protocol stop. Force recovery uses
+/// the instance record directly; the next listener reclaims a stale socket.
+pub fn forceKillDaemon(io: std.Io, arena: std.mem.Allocator, environ: *std.process.Environ.Map) !ForceKill {
+    const Instance = @import("Instance.zig");
+    const instance = (try Instance.read(io, arena, try Server.pidFilePath(arena, environ))) orelse {
+        const socket = try Server.socketPath(arena, environ);
+        std.Io.Dir.cwd().access(io, socket, .{}) catch |err| switch (err) {
+            error.FileNotFound => return .{ .killed = false, .pid = null },
+            else => return err,
+        };
+        return error.UnverifiedDaemonRecord;
+    };
+    return .{ .killed = try instance.terminate(io), .pid = instance.pid };
 }
 
-fn readPidFile(io: std.Io, arena: std.mem.Allocator, environ: *std.process.Environ.Map) ?u32 {
-    const path = Server.pidFilePath(arena, environ) catch return null;
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64)) catch return null;
-    const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    return std.fmt.parseInt(u32, trimmed, 10) catch null;
+test {
+    _ = @import("Instance.zig");
 }
-
-/// Terminates a process by pid. Returns true on a successful kill (or if
-/// the process was already gone).
-fn terminatePid(pid: u32) bool {
-    if (@import("builtin").os.tag != .windows) {
-        std.posix.kill(@intCast(pid), .KILL) catch |err| return err == error.ProcessNotFound;
-        return true;
-    }
-    const windows = std.os.windows;
-    const PROCESS_TERMINATE: u32 = 0x0001;
-    const handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-    // A null handle usually means the process is already gone — treat that
-    // as success (the daemon we wanted dead is dead).
-    if (handle == null or handle == windows.INVALID_HANDLE_VALUE) return true;
-    defer windows.CloseHandle(handle.?);
-    return TerminateProcess(handle.?, 1) != 0;
-}
-
-extern "kernel32" fn OpenProcess(
-    dwDesiredAccess: u32,
-    bInheritHandle: i32,
-    dwProcessId: u32,
-) callconv(.winapi) ?std.os.windows.HANDLE;
-
-extern "kernel32" fn TerminateProcess(
-    hProcess: std.os.windows.HANDLE,
-    uExitCode: u32,
-) callconv(.winapi) i32;

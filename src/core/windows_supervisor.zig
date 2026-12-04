@@ -337,7 +337,7 @@ pub const Supervisor = struct {
     }
 };
 
-fn readIdentity(process: windows.HANDLE) Error!Identity {
+pub fn readIdentity(process: windows.HANDLE) Error!Identity {
     const pid = GetProcessId(process);
     if (pid == 0) return error.IdentityUnavailable;
     var creation: windows.FILETIME = undefined;

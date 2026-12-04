@@ -26,7 +26,7 @@ recalled memory    > re-discovery
 - **Sessions** — a Terminus session maps to a remote tmux session. cwd/env persist between calls; disconnects don't destroy state.
 - **Memory & facts** — agents store what they learned about a server (deploy paths, service layout, gotchas) and recall it next conversation. Every `exec --json` response carries the server's memory keys.
 - **Stable JSON contract** — every command supports `--json`; every failure carries `"ok":false`. Exit 1 is a refusal or a proven failure (`{"ok":false,"error":"..."}`), 75 means the remote outcome could not be established and a blind retry is unsafe, 76 means the receipt could not be persisted. Remote exit codes pass through.
-- **Connection daemon** — repeated calls reuse a pooled SSH connection (~0.6 s vs ~2.3 s cold). It exits itself after 5 idle minutes and never leaves processes or stale sockets behind; any daemon failure falls back to direct SSH, visibly (`transport` / `daemonError` fields).
+- **Connection daemon** — serial commands on the same CLI socket reuse its authenticated SSH connection. Changing the endpoint, credentials or host-key pins requires fresh authentication. The daemon exits after 5 idle minutes by default. Windows uses direct SSH by default. The JSON output identifies the selected transport.
 
 ## Quick start
 
@@ -151,14 +151,21 @@ agent / human
 │            memories jobs facts history        │
 │  ssh/      libssh2: exec, SCP, auth           │
 │  session/  remote tmux + results + cursors    │
-│  daemon/   local unix-socket connection pool  │
+│  daemon/   local Unix-socket request server   │
 └───┬───────────────────────────┬──────────────┘
     │ ssh (direct)              │ unix socket
 ┌───▼─────────────┐   ┌─────────▼─────────────┐
 │ remote server    │   │ terminus daemon       │
-│ tmux sessions    │   │ pooled SSH, idle-exit │
+│ tmux sessions    │   │ per-request SSH       │
 └──────────────────┘   └───────────────────────┘
 ```
+
+### Coding conventions
+
+- Register a top-level command once in `src/cli/dispatch.zig`. Its entry supplies the handler and help text. Declare each named option and its type in `src/cli/args.zig` and validate command-specific combinations in the handler.
+- Validate CLI arguments, remote responses and persisted input at their boundaries. Preserve missing or malformed values as errors when zero or an empty result has a distinct meaning.
+- When a receipt explains an operation's state change, persist both in one SQLite transaction and update the in-memory state after commit. Keep destructive migration preconditions under the same write lock as the migration.
+- Test the observable contract at the nearest boundary. For example, check the database after a dry run and after a failed receipt write. Use `zig fmt` on changed Zig sources.
 
 ## Building from source
 

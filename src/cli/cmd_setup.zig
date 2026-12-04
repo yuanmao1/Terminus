@@ -26,10 +26,7 @@ const skill_md = @embedFile("terminus_skill");
 // What it may not be is unreadable, and what must not happen is the behaviour
 // this replaced: `autoRefresh` compared *content* and nothing else, so one local
 // build would overwrite `~/.claude/skills/terminus/SKILL.md` with a document
-// describing flags the terminus on the reader's PATH does not have. That failure
-// is not even loud at the far end — `args.zig` treats an unregistered flag as
-// taking a value, so `--restart` on an older binary eats the argument after it
-// and the command runs meaning something else.
+// describing flags the terminus on the reader's PATH does not have.
 
 /// The sentence the document states its minimum in, and what closes it. Read as
 /// literals, the way `skill_doc.zig` reads every other claim in that file: a
@@ -214,8 +211,7 @@ pub fn autoRefreshFor(
         std.debug.print(
             "terminus: not refreshing the agent skill — the document in this binary requires " ++
                 "terminus >= {s} and this build is {f}. Installing it would promise flags this " ++
-                "binary rejects, and an unregistered flag consumes the argument after it " ++
-                "instead of failing.\n",
+                "binary rejects.\n",
             .{ requirementText(doc) catch Overwrite.unreadable, binary },
         );
         return;

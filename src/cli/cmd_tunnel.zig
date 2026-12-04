@@ -69,7 +69,7 @@ fn destinationOrFatal(text: []const u8) Destination {
 
 pub fn run(ctx: *Cli.Ctx, raw_args: []const []const u8) !void {
     const parsed = Cli.parseArgs(ctx, raw_args);
-    if (parsed.boolean("json")) fatal("tunnel stdout is a byte stream; --json is not available", .{});
+    if (ctx.out.format == .json or parsed.boolean("json")) fatal("tunnel stdout is a byte stream; --json is not available", .{});
 
     const target_spec = parsed.positional(0) orelse fatal("{s}", .{usage});
     const target = Cli.Target.parse(target_spec);

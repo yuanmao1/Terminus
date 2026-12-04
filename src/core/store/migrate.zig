@@ -873,6 +873,10 @@ fn checkBeforeApplyLocked(db: *Db, refusal: ?*Refusal) PreApplyError!void {
     // (c) The historical shape, at whatever version this file actually claims.
     try checkPreReleaseDrift(db, refusal);
 
+    try checkDestructiveInputs(db, found, refusal);
+}
+
+fn checkDestructiveInputs(db: *Db, found: i64, refusal: ?*Refusal) PreApplyError!void {
     // (d) Checkpoint rows that v11 would destroy.
     if (found < checkpoints_recut_version and try tableExists(db, "transfer_checkpoints")) {
         const rows = try countCheckpoints(db);
@@ -960,11 +964,15 @@ fn userObjectCount(db: *Db) Db.Error!i64 {
     return stmt.columnInt(0);
 }
 
-pub fn apply(db: *Db) Db.Error!void {
+pub fn apply(db: *Db) PreApplyError!void {
+    return applyDiagnosed(db, null);
+}
+
+pub fn applyDiagnosed(db: *Db, refusal: ?*Refusal) PreApplyError!void {
     // Fast path: an up-to-date database takes no write lock at all, so the
     // common case (every CLI invocation) never contends with a peer.
     if (try userVersion(db) >= latest_version) return;
-    inline for (migrations, 1..) |sql, target| try applyOne(db, sql, target);
+    inline for (migrations, 1..) |sql, target| try applyOne(db, sql, target, refusal);
 }
 
 /// Detects a database built by a *pre-release* revision of a migration.
@@ -1163,11 +1171,15 @@ fn schemaTextEquals(db: *Db, name: [:0]const u8, want: []const u8) Db.Error!bool
 ///
 /// `PRAGMA user_version` participates in the transaction, so a failure
 /// anywhere rolls back both the DDL and the version bump.
-fn applyOne(db: *Db, sql: [:0]const u8, comptime target: usize) Db.Error!void {
+fn applyOne(db: *Db, sql: [:0]const u8, comptime target: usize, refusal: ?*Refusal) PreApplyError!void {
     if (try userVersion(db) >= target) return; // unlocked pre-check
     try db.exec("BEGIN IMMEDIATE");
     errdefer db.exec("ROLLBACK") catch {};
-    if (try userVersion(db) < target) {
+    const found = try userVersion(db);
+    if (found < target) {
+        // An older process can commit new rows after the read-only opening check.
+        if (target == checkpoints_recut_version or target == leases_reowned_version)
+            try checkDestructiveInputs(db, found, refusal);
         try db.exec(sql);
         try db.exec(std.fmt.comptimePrint("PRAGMA user_version = {d}", .{target}));
     }
@@ -1176,16 +1188,16 @@ fn applyOne(db: *Db, sql: [:0]const u8, comptime target: usize) Db.Error!void {
 
 /// Test-only: brings a database to exactly version `n` so the upgrade path
 /// from every historical version can be exercised.
-pub fn applyUpTo(db: *Db, n: usize) Db.Error!void {
+pub fn applyUpTo(db: *Db, n: usize) PreApplyError!void {
     inline for (migrations, 1..) |sql, target| {
-        if (target <= n) try applyOne(db, sql, target);
+        if (target <= n) try applyOne(db, sql, target, null);
     }
 }
 
 /// Test-only: runs one arbitrary statement through the same transactional
 /// wrapper the real migrations use, to prove failures roll back cleanly.
-pub fn applyRawForTest(db: *Db, sql: [:0]const u8, comptime target: usize) Db.Error!void {
-    return applyOne(db, sql, target);
+pub fn applyRawForTest(db: *Db, sql: [:0]const u8, comptime target: usize) PreApplyError!void {
+    return applyOne(db, sql, target, null);
 }
 
 pub fn userVersion(db: *Db) Db.Error!i64 {

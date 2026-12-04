@@ -40,33 +40,15 @@ pub fn main(init: std.process.Init) !void {
     // copy (npm upgrades don't re-run `terminus setup`).
     Cli.Setup.autoRefresh(&ctx);
 
-    // Global flags (--json, --db <path>) may appear anywhere; hoist them
-    // out so both `terminus --json help` and `terminus help --json` work.
-    var args: std.ArrayList([]const u8) = .empty;
-    var i: usize = 1;
-    var passthrough = false;
-    while (i < raw_args.len) : (i += 1) {
-        const arg = raw_args[i];
-        if (!passthrough) {
-            if (std.mem.eql(u8, arg, "--")) {
-                passthrough = true;
-            } else if (std.mem.eql(u8, arg, "--json")) {
-                out.format = .json;
-                continue;
-            } else if (std.mem.eql(u8, arg, "--db")) {
-                i += 1;
-                if (i >= raw_args.len) Cli.fail("--db requires a path", .{});
-                ctx.db_override = raw_args[i];
-                continue;
-            } else if (std.mem.startsWith(u8, arg, "--db=")) {
-                ctx.db_override = arg["--db=".len..];
-                continue;
-            }
-        }
-        try args.append(arena, arg);
-    }
-
-    try Cli.Dispatch.dispatchCommand(&ctx, args.items);
+    var globals: Cli.Args.Globals = .{};
+    var bad_name: []const u8 = "";
+    const args = globals.extract(arena, raw_args[1..], &bad_name) catch |err| {
+        if (globals.json) out.format = .json;
+        Cli.failArg(err, bad_name);
+    };
+    if (globals.json) out.format = .json;
+    ctx.db_override = globals.db;
+    try Cli.Dispatch.dispatchCommand(&ctx, args);
     try out.flush();
 
     // 交互会话留下的读线程停在一次取消不掉的控制台读上,而从 `main` 正常

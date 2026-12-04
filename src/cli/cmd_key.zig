@@ -109,7 +109,7 @@ fn validKind(kind: []const u8) bool {
     return false;
 }
 
-fn readFileFlag(ctx: *Cli.Ctx, parsed: *const Cli.Args.Parsed, flag: []const u8) !?[]u8 {
+fn readFileFlag(ctx: *Cli.Ctx, parsed: *const Cli.Args.Parsed, comptime flag: []const u8) !?[]u8 {
     const path = parsed.flag(flag) orelse return null;
     return std.Io.Dir.cwd().readFileAlloc(ctx.io, path, ctx.arena, .limited(1 << 20)) catch |err|
         fatal("cannot read {s}: {s}", .{ path, @errorName(err) });

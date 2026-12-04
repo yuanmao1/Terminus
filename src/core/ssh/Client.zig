@@ -699,6 +699,7 @@ pub const ExecResult = struct {
 pub const ExecError = error{
     ChannelOpenFailed,
     ExecFailed,
+    InputEofNotSent,
     ReadFailed,
     OutOfMemory,
     /// The far side replied with a refusal it issued **before** it had a session,
@@ -1062,6 +1063,19 @@ pub fn openPty(
 /// user interrupting.
 pub fn exec(client: *Client, arena: Allocator, command: []const u8) ExecError!ExecResult {
     if (trace_enabled) _ = c.libssh2_trace(client.session, ~@as(c_int, 0));
+    const channel = try client.openExec(command);
+    defer _ = c.libssh2_channel_free(channel);
+    try ChannelInput.sendEof(channel);
+    var stdout: Capture = .init(arena, null);
+    var stderr: Capture = .init(arena, null);
+    return .{
+        .exit_code = try client.finishExec(channel, &stdout, &stderr),
+        .stdout = try stdout.render(arena),
+        .stderr = try stderr.render(arena),
+    };
+}
+
+fn openExec(client: *Client, command: []const u8) ExecError!*c.LIBSSH2_CHANNEL {
     const channel = c.libssh2_channel_open_ex(
         client.session,
         "session",
@@ -1071,7 +1085,7 @@ pub fn exec(client: *Client, arena: Allocator, command: []const u8) ExecError!Ex
         null,
         0,
     ) orelse return error.ChannelOpenFailed;
-    defer _ = c.libssh2_channel_free(channel);
+    errdefer _ = c.libssh2_channel_free(channel);
 
     if (c.libssh2_channel_process_startup(
         channel,
@@ -1081,25 +1095,7 @@ pub fn exec(client: *Client, arena: Allocator, command: []const u8) ExecError!Ex
         @intCast(command.len),
     ) != 0) return error.ExecFailed;
 
-    // Read output under no timeout (a command may be silent for minutes),
-    // then restore the default timeout *before* channel teardown so a slow
-    // close can't wedge the next exec on the pooled connection.
-    c.libssh2_session_set_timeout(client.session, 0);
-    var stdout: Capture = .init(arena, null);
-    var stderr: Capture = .init(arena, null);
-    const drain_result = drainBoth(channel, &stdout, &stderr);
-    c.libssh2_session_set_timeout(client.session, 30_000);
-    try drain_result;
-
-    _ = c.libssh2_channel_close(channel);
-    _ = c.libssh2_channel_wait_closed(channel);
-    const exit_code = c.libssh2_channel_get_exit_status(channel);
-
-    return .{
-        .exit_code = exit_code,
-        .stdout = try stdout.render(arena),
-        .stderr = try stderr.render(arena),
-    };
+    return channel;
 }
 
 // --- the input channel -------------------------------------------------------
@@ -1230,6 +1226,12 @@ pub fn pumpInput(source: *std.Io.Reader, sink: InputSink, taken: *Accepted) Inpu
     try sink.end();
 }
 
+pub fn sendInput(input: ?InputStream, sink: InputSink) InputError!void {
+    if (input) |in| return pumpInput(in.source, sink, in.accepted);
+    // Commands that read to EOF must also finish when the caller supplied no input.
+    try sink.end();
+}
+
 /// The libssh2 side of `InputSink`.
 const ChannelInput = struct {
     channel: *c.LIBSSH2_CHANNEL,
@@ -1245,11 +1247,11 @@ const ChannelInput = struct {
 
     fn end(context: *anyopaque) InputError!void {
         const self: *ChannelInput = @ptrCast(@alignCast(context));
-        // This return used to be discarded. A dropped EOF is not a cosmetic
-        // loss: the remote process blocks on a read that never completes, and
-        // the drain below blocks waiting for output it will never produce, so
-        // the whole command hangs until somebody's timeout fires.
-        if (c.libssh2_channel_send_eof(self.channel) != 0) return error.InputEofNotSent;
+        return sendEof(self.channel);
+    }
+
+    fn sendEof(channel: *c.LIBSSH2_CHANNEL) error{InputEofNotSent}!void {
+        if (c.libssh2_channel_send_eof(channel) != 0) return error.InputEofNotSent;
     }
 
     fn sink(self: *ChannelInput) InputSink {
@@ -1290,50 +1292,35 @@ pub fn execRetained(
     input: ?InputStream,
     output: *Retained,
 ) (ExecError || InputError)!ExecResult {
-    output.* = .{};
-    const channel = c.libssh2_channel_open_ex(
-        client.session,
-        "session",
-        "session".len,
-        c.LIBSSH2_CHANNEL_WINDOW_DEFAULT,
-        c.LIBSSH2_CHANNEL_PACKET_DEFAULT,
-        null,
-        0,
-    ) orelse return error.ChannelOpenFailed;
-    defer _ = c.libssh2_channel_free(channel);
-
-    if (c.libssh2_channel_process_startup(
-        channel,
-        "exec",
-        "exec".len,
-        command.ptr,
-        @intCast(command.len),
-    ) != 0) return error.ExecFailed;
-
-    if (input) |in| {
-        var sink: ChannelInput = .{ .channel = channel };
-        try pumpInput(in.source, sink.sink(), in.accepted);
-    }
-
-    c.libssh2_session_set_timeout(client.session, 0);
     var stdout: Capture = .init(arena, output_ceiling);
     var stderr: Capture = .init(arena, output_ceiling);
-    const drain_result = drainBoth(channel, &stdout, &stderr);
+    defer output.* = .{ .stdout = stdout.passed(), .stderr = stderr.passed() };
+    return .{
+        .exit_code = try client.execTo(command, input, &stdout, &stderr),
+        .stdout = try stdout.render(arena),
+        .stderr = try stderr.render(arena),
+    };
+}
+
+pub fn execTo(client: *Client, command: []const u8, input: ?InputStream, stdout: anytype, stderr: ?*Capture) (ExecError || InputError)!i32 {
+    const channel = try client.openExec(command);
+    defer _ = c.libssh2_channel_free(channel);
+    var sink: ChannelInput = .{ .channel = channel };
+    try sendInput(input, sink.sink());
+    return client.finishExec(channel, stdout, stderr);
+}
+
+fn finishExec(client: *Client, channel: *c.LIBSSH2_CHANNEL, stdout: anytype, stderr: ?*Capture) ExecError!i32 {
+    c.libssh2_session_set_timeout(client.session, 0);
+    const drain_result = drainBoth(channel, stdout, stderr);
+    // Restore the timeout before teardown, including after a failed read.
     c.libssh2_session_set_timeout(client.session, 30_000);
-    // Before the error is raised, so a transport loss reports what did arrive
-    // rather than a zero.
-    output.stdout = stdout.passed();
-    output.stderr = stderr.passed();
     try drain_result;
 
     _ = c.libssh2_channel_close(channel);
     _ = c.libssh2_channel_wait_closed(channel);
 
-    return .{
-        .exit_code = c.libssh2_channel_get_exit_status(channel),
-        .stdout = try stdout.render(arena),
-        .stderr = try stderr.render(arena),
-    };
+    return c.libssh2_channel_get_exit_status(channel);
 }
 
 /// Interleaved blocking drain of stdout+stderr until channel EOF. Reading
@@ -1348,8 +1335,8 @@ pub fn execRetained(
 /// on a ceiling here.
 fn drainBoth(
     channel: *c.LIBSSH2_CHANNEL,
-    out: *Capture,
-    err: *Capture,
+    out: anytype,
+    err: ?*Capture,
 ) ExecError!void {
     var buffer: [read_bytes]u8 = undefined;
     var out_eof = false;
@@ -1372,7 +1359,7 @@ fn drainBoth(
         if (!err_eof) {
             const ne = c.libssh2_channel_read_ex(channel, c.SSH_EXTENDED_DATA_STDERR, &buffer, buffer.len);
             if (ne > 0) {
-                try err.push(buffer[0..@intCast(ne)]);
+                if (err) |capture| try capture.push(buffer[0..@intCast(ne)]);
             } else {
                 err_eof = true; // 0 (EOF) or error: stop reading stderr
             }
@@ -1705,7 +1692,7 @@ pub fn retain(
     };
 }
 
-fn feed(capture: *Capture, bytes: []const u8, pieces: usize) Allocator.Error!void {
+pub fn feed(capture: anytype, bytes: []const u8, pieces: usize) Allocator.Error!void {
     const step = @max(pieces, 1);
     var rest = bytes;
     while (rest.len > 0) {
@@ -1798,6 +1785,49 @@ pub const Observer = struct {
 /// The streaming window, in both directions. Bounded and constant: this is the
 /// number that makes a transfer's peak memory independent of the file's size.
 pub const chunk_bytes = 1 << 20;
+
+/// A binary exec session keeps stderr outside the byte stream. The ordinary
+/// exec APIs capture output and cannot carry a file of unbounded size.
+pub const FileChannel = struct {
+    handle: *c.LIBSSH2_CHANNEL,
+
+    pub fn deinit(self: FileChannel) void {
+        _ = c.libssh2_channel_free(self.handle);
+    }
+
+    pub fn read(self: FileChannel, bytes: []u8) ExecError!usize {
+        const n = c.libssh2_channel_read_ex(self.handle, 0, bytes.ptr, bytes.len);
+        if (n < 0) return error.ReadFailed;
+        return @intCast(n);
+    }
+
+    pub fn writeAll(self: FileChannel, bytes: []const u8) error{WriteFailed}!void {
+        var written: usize = 0;
+        while (written < bytes.len) {
+            const n = c.libssh2_channel_write_ex(self.handle, 0, bytes.ptr + written, bytes.len - written);
+            if (n <= 0) return error.WriteFailed;
+            written += @intCast(n);
+        }
+    }
+
+    pub fn endInput(self: FileChannel) ExecError!void {
+        try ChannelInput.sendEof(self.handle);
+    }
+
+    pub fn finish(self: FileChannel) ExecError!c_int {
+        if (c.libssh2_channel_wait_eof(self.handle) != 0 or
+            c.libssh2_channel_close(self.handle) != 0) return error.ExecFailed;
+        return c.libssh2_channel_get_exit_status(self.handle);
+    }
+};
+
+pub fn openFileChannel(client: *Client, command: []const u8) ExecError!FileChannel {
+    const handle = try client.openExec(command);
+    errdefer _ = c.libssh2_channel_free(handle);
+    if (c.libssh2_channel_handle_extended_data2(handle, c.LIBSSH2_CHANNEL_EXTENDED_DATA_IGNORE) != 0)
+        return error.ExecFailed;
+    return .{ .handle = handle };
+}
 
 /// Uploads a local file over SCP in constant memory. `mode` is the remote
 /// permission bits (e.g. 0o644).

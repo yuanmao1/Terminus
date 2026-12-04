@@ -144,6 +144,7 @@ fn planFatal(store: *Store, err: anyerror) noreturn {
         error.OperationAlreadyStarted => "PLAN_OPERATION_ALREADY_STARTED",
         error.OperationAlreadyAttached => "PLAN_OPERATION_ALREADY_ATTACHED",
         error.OperationServerMismatch => "PLAN_OPERATION_SERVER_MISMATCH",
+        error.OperationMutationMismatch => "PLAN_OPERATION_MUTATION_MISMATCH",
         error.PhaseAlreadySettled => "PLAN_PHASE_ALREADY_SETTLED",
         error.NoRetry => "PLAN_NO_RETRY",
         error.InvalidPhaseOrder => "PLAN_INVALID_ORDER",

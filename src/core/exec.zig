@@ -79,6 +79,15 @@ pub const Executor = union(enum) {
         };
     }
 
+    /// A framed reply needs its original read stream before any text retention.
+    pub fn execTo(e: Executor, command: []const u8, input: Ssh.InputStream, stdout: anytype) (Ssh.ExecError || Ssh.InputError)!i32 {
+        return switch (e) {
+            .direct => |client| client.execTo(command, input, stdout, null),
+            .scripted => |client| client.execTo(command, input, stdout),
+            .daemon => error.InputUnsupported,
+        };
+    }
+
     /// Whether this transport has a channel for the command's standard input.
     ///
     /// Asked *before* the scope guard binds, so a transport that cannot carry
@@ -188,19 +197,36 @@ pub const Scripted = struct {
         return .{ .scripted = s };
     }
 
-    pub fn exec(s: *Scripted, arena: Allocator, command: []const u8) Ssh.ExecError!Ssh.ExecResult {
+    fn nextReply(s: *Scripted, command: []const u8) Ssh.ExecError!Ssh.ExecResult {
         s.seen.append(s.arena, s.arena.dupe(u8, command) catch command) catch {};
         if (s.index >= s.steps.len) return error.ExecFailed;
         const step = s.steps[s.index];
         s.index += 1;
         return switch (step) {
-            .reply => |r| .{
-                .exit_code = r.exit_code,
-                .stdout = arena.dupe(u8, r.stdout) catch return error.OutOfMemory,
-                .stderr = arena.dupe(u8, r.stderr) catch return error.OutOfMemory,
-            },
+            .reply => |r| r,
             .transport_error => |err| err,
         };
+    }
+
+    pub fn exec(s: *Scripted, arena: Allocator, command: []const u8) Ssh.ExecError!Ssh.ExecResult {
+        const reply = try s.nextReply(command);
+        return .{
+            .exit_code = reply.exit_code,
+            .stdout = try arena.dupe(u8, reply.stdout),
+            .stderr = try arena.dupe(u8, reply.stderr),
+        };
+    }
+
+    fn replyWithInput(s: *Scripted, command: []const u8, input: ?Ssh.InputStream) (Ssh.ExecError || Ssh.InputError)!Ssh.ExecResult {
+        var sink: Input = .{ .owner = s };
+        try Ssh.sendInput(input, sink.sink());
+        return s.nextReply(command);
+    }
+
+    fn execTo(s: *Scripted, command: []const u8, input: Ssh.InputStream, stdout: anytype) (Ssh.ExecError || Ssh.InputError)!i32 {
+        const reply = try s.replyWithInput(command, input);
+        try Ssh.feed(stdout, reply.stdout, s.reads_of);
+        return reply.exit_code;
     }
 
     /// `exec`, after streaming `source` into this channel and under the same
@@ -222,21 +248,8 @@ pub const Scripted = struct {
         output: *Ssh.Retained,
     ) (Ssh.ExecError || Ssh.InputError)!Ssh.ExecResult {
         output.* = .{};
-        if (input) |in| {
-            var sink: Input = .{ .owner = s };
-            try Ssh.pumpInput(in.source, sink.sink(), in.accepted);
-        }
-        s.seen.append(s.arena, s.arena.dupe(u8, command) catch command) catch {};
-        if (s.index >= s.steps.len) return error.ExecFailed;
-        const step = s.steps[s.index];
-        s.index += 1;
-        return switch (step) {
-            // Not duped onto `arena` first: a harness that copied the whole
-            // fixture before the ceiling saw it would be the thing that grew,
-            // and the bounded-memory gate would be measuring the harness.
-            .reply => |r| Ssh.retain(arena, r, output, s.reads_of),
-            .transport_error => |err| err,
-        };
+        const reply = try s.replyWithInput(command, input);
+        return Ssh.retain(arena, reply, output, s.reads_of);
     }
 
     pub fn errorMessage(s: *const Scripted) []const u8 {

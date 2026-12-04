@@ -6,6 +6,20 @@
 
 const std = @import("std");
 
+test "interactive transfers preserve the selected store and each path argument" {
+    const attach = @import("cmd_attach.zig");
+    var storage: [7][]const u8 = undefined;
+    const db = "profiles/staging store.db";
+    for ([_][]const u8{ "push", "pull" }) |verb| {
+        const command = [5][]const u8{ "terminus", verb, "box", "first", "second" };
+        const implicit = attach.transferArgv(&storage, command, null);
+        try std.testing.expectEqualDeep(command[0..], implicit);
+        const explicit = attach.transferArgv(&storage, command, db);
+        const expected = command ++ [2][]const u8{ "--db", db };
+        try std.testing.expectEqualDeep(expected[0..], explicit);
+    }
+}
+
 test "interactive verbs never take the daemon transport" {
     // spec 决策一:daemon 协议是长度前缀 JSON 帧,载不动裸字节流。
     // 这是源码层面的契约,和 cmd_tunnel.zig 的同名门禁同理 —— 一次
@@ -194,11 +208,13 @@ test "the session lease is handed back when the session ends, not left to its TT
     try std.testing.expect(std.mem.indexOf(u8, body, "defer _ = Cli.releaseClaim" ++ "Reporting()") != null);
 }
 
-test "attach reconnects the pane log before a human types into the session" {
-    // `write` 停掉的日志只等下一次 `read` 接回;不在这里接,人在 attach 里
-    // 敲的一切都不进日志,而进入时那句"会写入远端 pane 日志"是假话。
+test "attach resumes the pane log only after reserving the session and before opening the pty" {
     const body = fnBody("pub fn " ++ "run(ctx");
+    const claim_at = std.mem.indexOf(u8, body, "Cli.register" ++ "Claim(").?;
+    const submitted_at = std.mem.indexOf(u8, body, "execution.submitted(").?;
     const resume_at = std.mem.indexOf(u8, body, "Tmux.resume" ++ "Log(").?;
     const pty_at = std.mem.indexOf(u8, body, "client.open" ++ "Pty(").?;
+    try std.testing.expect(claim_at < submitted_at);
+    try std.testing.expect(submitted_at < resume_at);
     try std.testing.expect(resume_at < pty_at);
 }

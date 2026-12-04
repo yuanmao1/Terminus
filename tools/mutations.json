@@ -1303,10 +1303,10 @@
     },
     {
       "id": "M3.2-restart-not-a-bool-flag",
-      "rule": "`--restart` never consumes the argument after it. A flag missing from `bool_flags` is not a compile error: written last it fails with \"a flag is missing its value\", and written before `--json` it eats it.",
+      "rule": "The runtime parser must recognize --restart as a boolean and leave the next argument intact.",
       "file": "src/cli/args.zig",
-      "find": "\"all\", \"restart\", \"resume\", \"no-clobber\", \"normalize-lf\", \"trust-on-first-use\", \"rotate\", \"revoke\", \"allow-helper-install\", \"detach\", \"follow\", \"mounts\", \"containers\", \"cleanup-candidates\" };",
-      "replace": "\"all\", \"resume\", \"no-clobber\", \"normalize-lf\", \"trust-on-first-use\", \"rotate\", \"revoke\", \"allow-helper-install\", \"detach\", \"follow\", \"mounts\", \"containers\", \"cleanup-candidates\" };",
+      "find": "if (std.meta.stringToEnum(BooleanOption, opt.name) != null) return .boolean;",
+      "replace": "if (std.meta.stringToEnum(BooleanOption, opt.name) != null and !std.mem.eql(u8, opt.name, \"restart\")) return .boolean;",
       "expect_gate": "gate: every boolean flag this command takes is registered, so none swallows the next argument"
     },
     {
@@ -1327,10 +1327,10 @@
     },
     {
       "id": "M3.3-resume-not-a-bool-flag",
-      "rule": "`--resume` never consumes the argument after it. The sibling of `M3.2-restart-not-a-bool-flag`, and the second time this exact omission would have shipped: a flag missing from `bool_flags` is not a compile error and no helper-level gate sees it.",
+      "rule": "The runtime parser must recognize --resume as a boolean and leave the next argument intact.",
       "file": "src/cli/args.zig",
-      "find": "\"all\", \"restart\", \"resume\", \"no-clobber\", \"normalize-lf\", \"trust-on-first-use\", \"rotate\", \"revoke\", \"allow-helper-install\", \"detach\", \"follow\", \"mounts\", \"containers\", \"cleanup-candidates\" };",
-      "replace": "\"all\", \"restart\", \"no-clobber\", \"normalize-lf\", \"trust-on-first-use\", \"rotate\", \"revoke\", \"allow-helper-install\", \"detach\", \"follow\", \"mounts\", \"containers\", \"cleanup-candidates\" };",
+      "find": "if (std.meta.stringToEnum(BooleanOption, opt.name) != null) return .boolean;",
+      "replace": "if (std.meta.stringToEnum(BooleanOption, opt.name) != null and !std.mem.eql(u8, opt.name, \"resume\")) return .boolean;",
       "expect_gate": "gate: every boolean flag this command takes is registered, so none swallows the next argument"
     },
     {
@@ -1479,10 +1479,10 @@
     },
     {
       "id": "M3-noclobber-flag-is-registered",
-      "rule": "A boolean flag missing from `args.bool_flags` is not a compile error and silently eats the argument after it.",
+      "rule": "The runtime parser must recognize --no-clobber as a boolean and leave the next argument intact.",
       "file": "src/cli/args.zig",
-      "find": "\"all\", \"restart\", \"resume\", \"no-clobber\", \"normalize-lf\", \"trust-on-first-use\", \"rotate\", \"revoke\", \"allow-helper-install\", \"detach\", \"follow\", \"mounts\", \"containers\", \"cleanup-candidates\" };",
-      "replace": "\"all\", \"restart\", \"resume\", \"normalize-lf\", \"trust-on-first-use\", \"rotate\", \"revoke\", \"allow-helper-install\", \"detach\", \"follow\", \"mounts\", \"containers\", \"cleanup-candidates\" };",
+      "find": "if (std.meta.stringToEnum(BooleanOption, opt.name) != null) return .boolean;",
+      "replace": "if (std.meta.stringToEnum(BooleanOption, opt.name) != null and !std.mem.eql(u8, opt.name, \"no-clobber\")) return .boolean;",
       "expect_gate": "gate: every boolean flag this command takes is registered, so none swallows the next argument"
     },
     {
@@ -1503,10 +1503,10 @@
     },
     {
       "id": "M4-normalize-lf-flag-is-registered",
-      "rule": "A boolean flag missing from `args.bool_flags` is not a compile error and silently eats the argument after it.",
+      "rule": "The runtime parser must recognize --normalize-lf as a boolean and leave the next argument intact.",
       "file": "src/cli/args.zig",
-      "find": "\"all\", \"restart\", \"resume\", \"no-clobber\", \"normalize-lf\", \"trust-on-first-use\", \"rotate\", \"revoke\", \"allow-helper-install\", \"detach\", \"follow\", \"mounts\", \"containers\", \"cleanup-candidates\" };",
-      "replace": "\"all\", \"restart\", \"resume\", \"no-clobber\", \"trust-on-first-use\", \"rotate\", \"revoke\", \"allow-helper-install\", \"detach\", \"follow\", \"mounts\", \"containers\", \"cleanup-candidates\" };",
+      "find": "if (std.meta.stringToEnum(BooleanOption, opt.name) != null) return .boolean;",
+      "replace": "if (std.meta.stringToEnum(BooleanOption, opt.name) != null and !std.mem.eql(u8, opt.name, \"normalize-lf\")) return .boolean;",
       "expect_gate": "gate: every boolean flag exec takes is registered, so none swallows the next argument"
     },
     {
@@ -1927,10 +1927,10 @@
     },
     {
       "id": "G13-shell-flag-registered-as-boolean",
-      "rule": "`--shell` takes a value, so it must not be in `bool_flags`. Registered there it stops consuming its argument, the shell's name becomes a positional, and `trailing` sends that name as the command - a run that executes the word `none`.",
+      "rule": "The shell option consumes its value so the shell name cannot become a remote command.",
       "file": "src/cli/args.zig",
-      "find": "\"all\", \"restart\", \"resume\", \"no-clobber\", \"normalize-lf\", \"trust-on-first-use\", \"rotate\", \"revoke\", \"allow-helper-install\", \"detach\", \"follow\", \"mounts\", \"containers\", \"cleanup-candidates\" };",
-      "replace": "\"all\", \"restart\", \"resume\", \"no-clobber\", \"normalize-lf\", \"trust-on-first-use\", \"rotate\", \"revoke\", \"allow-helper-install\", \"detach\", \"follow\", \"mounts\", \"containers\", \"cleanup-candidates\", \"shell\" };",
+      "find": "if (std.meta.stringToEnum(BooleanOption, opt.name) != null) return .boolean;",
+      "replace": "if (std.meta.stringToEnum(BooleanOption, opt.name) != null or std.mem.eql(u8, opt.name, \"shell\")) return .boolean;",
       "expect_gate": "gate: every boolean flag exec takes is registered, so none swallows the next argument"
     },
     {
@@ -2401,7 +2401,7 @@
       "id": "sync-exclude-quotes-owned-by-the-template",
       "rule": "A `--exclude` pattern is one shell word. `pull` built `\" --exclude='*{s}*'\"` from values `parseExcludes` only trims whitespace from, so the quotes belonged to the template and escaped nothing: a pattern holding an apostrophe ended that word early and the rest of it became syntax in the middle of a `tar` command line. The same file has validated the sibling argument of that template since an earlier audit.",
       "file": "src/cli/cmd_sync.zig",
-      "find": "    const value = try std.mem.concat(arena, u8, &.{ \"--exclude=*\", pattern, \"*\" });\n    return std.fmt.allocPrint(arena, \"{f}\", .{Core.shell.word(value)});\n",
+      "find": "    const value = try std.mem.concat(arena, u8, &.{ \"--exclude=\", try exclusionGlob(arena, pattern) });\n    return std.fmt.allocPrint(arena, \"{f}\", .{Core.shell.word(value)});\n",
       "replace": "    return std.fmt.allocPrint(arena, \"--exclude='*{s}*'\", .{pattern});\n",
       "expect_gate": "gate: every --exclude pattern is one shell word, and the archive script proves it"
     },
@@ -2465,8 +2465,8 @@
       "id": "sync-probe-quotes-owned-by-the-template",
       "rule": "The remote directory is a `shell.Word` in every script `sync` sends, not a value inside quotes the template owns. `validateRemotePath` admits a space, a `;`, a `|` and a `&`, which were harmless only because of those quotes — the arrangement that has failed in this project seven times.",
       "file": "src/cli/cmd_sync.zig",
-      "find": "        \\\\[ -d {[dir]f} ] || exit {[missing]d}\n        \\\\cd -- {[dir]f} && find . -type f | wc -l && du -sb . | cut -f1\n    , .{ .dir = Core.shell.word(remote_dir), .missing = missing_dir_exit });",
-      "replace": "        \\\\[ -d '{[dir]s}' ] || exit {[missing]d}\n        \\\\cd '{[dir]s}' && find . -type f | wc -l && du -sb . | cut -f1\n    , .{ .dir = remote_dir, .missing = missing_dir_exit });",
+      "find": "    try script.writer.print(\n        \\\\[ -d {[dir]f} ] || exit {[missing]d}\n        \\\\cd -- {[dir]f} || exit 1\n        \\\\if find . -prune -printf '' >/dev/null 2>&1; then\n        \\\\  set -- -printf '%s\\n'\n        \\\\else\n        \\\\  set -- -exec sh -c 'for file do wc -c < \"$file\" || exit 1; done' sh '{{}}' +\n        \\\\fi\n        \\\\{{ find .\n    , .{ .dir = Core.shell.word(remote_dir), .missing = missing_dir_exit });",
+      "replace": "    try script.writer.print(\n        \\\\[ -d '{[dir]s}' ] || exit {[missing]d}\n        \\\\cd -- '{[dir]s}' || exit 1\n        \\\\if find . -prune -printf '' >/dev/null 2>&1; then\n        \\\\  set -- -printf '%s\\n'\n        \\\\else\n        \\\\  set -- -exec sh -c 'for file do wc -c < \"$file\" || exit 1; done' sh '{{}}' +\n        \\\\fi\n        \\\\{{ find .\n    , .{ .dir = remote_dir, .missing = missing_dir_exit });",
       "expect_gate": "gate: cmd_sync's script builders splice no value raw, and its excludes are words"
     },
     {
@@ -2809,8 +2809,8 @@
       "id": "G5h-decode-swaps-the-two-streams",
       "rule": "stdout and stderr are separate frame kinds because they are separate streams, and it is the host decoder that has to keep them apart - the helper already labelled them. Crossing them makes a command diagnostics indistinguishable from its output. Merging the two arms was the first attempt and the compiler caught it: `err_out` was then never mutated and Zig refuses a read-only `var`. Swapping them keeps both mutated. This also establishes that the real-kernel gates run through the production decoder - before it moved out of test/blackbox.zig a defect on these lines was invisible to all nine of them.",
       "file": "src/core/supervisor.zig",
-      "find": "                Kind.stdout => try out.appendSlice(arena, payload),\n                Kind.stderr => try err_out.appendSlice(arena, payload),",
-      "replace": "                Kind.stdout => try err_out.appendSlice(arena, payload),\n                Kind.stderr => try out.appendSlice(arena, payload),",
+      "find": "                Kind.stdout => .{ .stdout = payload },\n                Kind.stderr => .{ .stderr = payload },",
+      "replace": "                Kind.stdout => .{ .stderr = payload },\n                Kind.stderr => .{ .stdout = payload },",
       "expect_gate": "blackbox: the helper's streams carry a NUL and a forged exit marker unchanged"
     },
     {
@@ -2838,12 +2838,12 @@
       "expect_gate": "gate: every ending maps to one terminal, and a deadline we could not confirm is not one we enforced"
     },
     {
-      "id": "Gf-a-boolean-flag-goes-unregistered",
-      "rule": "An unregistered boolean is always false AND the argument after the flag is eaten as its value, so --revoke --key-type X becomes revoke=\"--key-type\" with revoke reading false. Three of server pin five actions shipped exactly that way, while the comment above bool_flags already said a new flag belongs there and in a gate in the same commit. This holds the class: the gate walks src/cli at test time, so a new file is covered without anyone remembering to add it.",
+      "id": "Gf-explicit-boolean-is-honored",
+      "rule": "An explicit true on a boolean option enables the same behavior as its bare spelling, including import dry runs.",
       "file": "src/cli/args.zig",
-      "find": "\"normalize-lf\", \"trust-on-first-use\", \"rotate\", \"revoke\", \"allow-helper-install\", \"detach\", \"follow\", \"mounts\", \"containers\", \"cleanup-candidates\" };",
-      "replace": "\"normalize-lf\", \"trust-on-first-use\", \"rotate\", \"allow-helper-install\", \"detach\", \"follow\", \"mounts\", \"containers\", \"cleanup-candidates\" };",
-      "expect_gate": "gate: every boolean flag production code reads is registered, and every registration is read"
+      "find": "if (std.mem.eql(u8, value, \"true\")) return .{ .boolean = true };",
+      "replace": "if (std.mem.eql(u8, value, \"true\")) return .{ .boolean = false };",
+      "expect_gate": "boolean assignments and unknown options are validated before dispatch"
     },
     {
       "id": "G17e-daemon-judges-the-key-inside-the-exec",

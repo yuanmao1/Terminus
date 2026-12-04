@@ -16,6 +16,7 @@
 //! looks the same but is not.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Ssh = @import("ssh/Client.zig");
 
 pub const Mode = enum { shell, helper };
 
@@ -285,6 +286,40 @@ pub const wire = struct {
         FrameTooLarge,
     } || Allocator.Error;
 
+    const Frame = union(enum) {
+        started: Started,
+        ended: Ended,
+        stdout: []const u8,
+        stderr: []const u8,
+        failed: []const u8,
+        next_offset: u64,
+        dropped: struct { stdout: u64, stderr: u64 },
+
+        fn parse(body: []const u8) DecodeError!Frame {
+            const payload = body[1..];
+            return switch (body[0]) {
+                Kind.started => if (payload.len != 24) error.StartedFrameWrongSize else .{ .started = .{
+                    .pid = std.mem.readInt(i64, payload[0..8], .little),
+                    .pgid = std.mem.readInt(i64, payload[8..16], .little),
+                    .token = std.mem.readInt(u64, payload[16..24], .little),
+                } },
+                Kind.exited => if (payload.len != 5) error.EndedFrameWrongSize else .{ .ended = .{
+                    .how = @fromBackingInt(@intCast(payload[0])),
+                    .status = std.mem.readInt(i32, payload[1..5], .little),
+                } },
+                Kind.stdout => .{ .stdout = payload },
+                Kind.stderr => .{ .stderr = payload },
+                Kind.failed => .{ .failed = payload },
+                Kind.state => if (payload.len != 8) error.EndedFrameWrongSize else .{ .next_offset = std.mem.readInt(u64, payload[0..8], .little) },
+                Kind.truncated => if (payload.len != 16) error.EndedFrameWrongSize else .{ .dropped = .{
+                    .stdout = std.mem.readInt(u64, payload[0..8], .little),
+                    .stderr = std.mem.readInt(u64, payload[8..16], .little),
+                } },
+                else => error.UnknownFrameKind,
+            };
+        }
+    };
+
     /// Reads a reply stream.
     ///
     /// Sizes are checked rather than assumed: a frame whose declared length is
@@ -307,38 +342,19 @@ pub const wire = struct {
             if (n == 0) break;
             if (n > max_frame) return error.FrameTooLarge;
             if (at + 4 + n > bytes.len) break;
-            const kind = bytes[at + 4];
-            const payload = bytes[at + 5 ..][0 .. n - 1];
+            const frame = try Frame.parse(bytes[at + 4 ..][0..n]);
             at += 4 + n;
-            switch (kind) {
-                Kind.started => {
-                    if (payload.len != 24) return error.StartedFrameWrongSize;
-                    try started.append(arena, .{
-                        .pid = std.mem.readInt(i64, payload[0..8], .little),
-                        .pgid = std.mem.readInt(i64, payload[8..16], .little),
-                        .token = std.mem.readInt(u64, payload[16..24], .little),
-                    });
+            switch (frame) {
+                .started => |v| try started.append(arena, v),
+                .ended => |v| try ended.append(arena, v),
+                .stdout => |data| try out.appendSlice(arena, data),
+                .stderr => |data| try err_out.appendSlice(arena, data),
+                .failed => |message| failed = message,
+                .next_offset => |value| next_offset = value,
+                .dropped => |counts| {
+                    dropped_stdout = counts.stdout;
+                    dropped_stderr = counts.stderr;
                 },
-                Kind.exited => {
-                    if (payload.len != 5) return error.EndedFrameWrongSize;
-                    try ended.append(arena, .{
-                        .how = @fromBackingInt(@intCast(payload[0])),
-                        .status = std.mem.readInt(i32, payload[1..5], .little),
-                    });
-                },
-                Kind.stdout => try out.appendSlice(arena, payload),
-                Kind.stderr => try err_out.appendSlice(arena, payload),
-                Kind.failed => failed = payload,
-                Kind.state => {
-                    if (payload.len != 8) return error.EndedFrameWrongSize;
-                    next_offset = std.mem.readInt(u64, payload[0..8], .little);
-                },
-                Kind.truncated => {
-                    if (payload.len != 16) return error.EndedFrameWrongSize;
-                    dropped_stdout = std.mem.readInt(u64, payload[0..8], .little);
-                    dropped_stderr = std.mem.readInt(u64, payload[8..16], .little);
-                },
-                else => return error.UnknownFrameKind,
             }
         }
 
@@ -589,6 +605,17 @@ test "gate: a reply that ends mid-frame is not a reply that said nothing" {
     const clean = try wire.decode(arena, whole.items);
     try t.expectEqual(@as(usize, 0), clean.trailing);
     try t.expectEqual(wire.How.timed_out_killed, clean.ended[0].how);
+
+    var fragmented = HelperStream.init(arena);
+    try t.expect(fragmented.isEmpty());
+    for (stream.items) |byte| try fragmented.push(&.{byte});
+    try t.expect(!fragmented.isEmpty());
+    try t.expectError(error.TruncatedFrame, fragmented.finish(75));
+    try fragmented.push(&.{ 0, 0, 0 });
+    const finished = try fragmented.finish(75);
+    try t.expectEqual(@as(i32, 0), finished.ending.exited);
+    try fragmented.push(whole.items);
+    try t.expectError(error.HelperReplyAmbiguous, fragmented.finish(75));
 }
 
 test "detached read requests and cursor metadata are framed exactly" {
@@ -726,36 +753,122 @@ pub const HelperReplyError = wire.DecodeError || error{
     HelperReplyAmbiguous,
 };
 
+/// A single execution can emit arbitrarily many frames. Only an unfinished
+/// frame needs scratch space; output limits apply to the two decoded streams.
+pub const HelperStream = struct {
+    arena: Allocator,
+    stdout: Ssh.Capture,
+    stderr: Ssh.Capture,
+    header: [4]u8 = undefined,
+    header_len: usize = 0,
+    partial: std.ArrayList(u8) = .empty,
+    started: ?wire.Started = null,
+    ended: ?wire.Ended = null,
+    failure: ?HelperReplyError = null,
+    received: bool = false,
+
+    pub fn init(arena: Allocator) HelperStream {
+        return initWithCeiling(arena, Ssh.output_ceiling);
+    }
+
+    fn initWithCeiling(arena: Allocator, ceiling: ?Ssh.Ceiling) HelperStream {
+        return .{
+            .arena = arena,
+            .stdout = .init(arena, ceiling),
+            .stderr = .init(arena, ceiling),
+        };
+    }
+
+    pub fn isEmpty(self: *const HelperStream) bool {
+        return !self.received;
+    }
+
+    pub fn push(self: *HelperStream, bytes: []const u8) Allocator.Error!void {
+        var rest = bytes;
+        while (rest.len > 0 and self.failure == null) {
+            self.received = true;
+            if (self.header_len < self.header.len) {
+                const n = @min(self.header.len - self.header_len, rest.len);
+                @memcpy(self.header[self.header_len..][0..n], rest[0..n]);
+                self.header_len += n;
+                rest = rest[n..];
+                if (self.header_len < self.header.len) return;
+            }
+            const size = std.mem.readInt(u32, &self.header, .little);
+            if (size == 0 or size > wire.max_frame) {
+                self.failure = if (size == 0) error.TruncatedFrame else error.FrameTooLarge;
+                return;
+            }
+
+            const n = @min(size - self.partial.items.len, rest.len);
+            const body = if (n == size) rest[0..n] else body: {
+                try self.partial.appendSlice(self.arena, rest[0..n]);
+                if (self.partial.items.len < size) return;
+                break :body self.partial.items;
+            };
+            const frame = wire.Frame.parse(body) catch |err| {
+                self.failure = err;
+                return;
+            };
+            switch (frame) {
+                .started => |v| if (self.started != null) {
+                    self.failure = error.HelperReplyAmbiguous;
+                } else {
+                    self.started = v;
+                },
+                .ended => |v| if (self.ended != null) {
+                    self.failure = error.HelperReplyAmbiguous;
+                } else {
+                    self.ended = v;
+                },
+                .stdout => |data| try self.stdout.push(data),
+                .stderr => |data| try self.stderr.push(data),
+                .failed => self.failure = error.HelperReportedFailure,
+                .next_offset, .dropped => {},
+            }
+            rest = rest[n..];
+            self.partial.clearRetainingCapacity();
+            self.header_len = 0;
+        }
+    }
+
+    pub fn passed(self: *const HelperStream) Ssh.Retained {
+        return .{ .stdout = self.stdout.passed(), .stderr = self.stderr.passed() };
+    }
+
+    pub fn finish(self: *const HelperStream, deadline_ms: u64) HelperReplyError!Observed {
+        if (self.failure) |err| return err;
+        if (self.header_len != 0) return error.TruncatedFrame;
+        const started = self.started orelse return error.HelperDidNotStart;
+        const ended = self.ended orelse return error.HelperDidNotFinish;
+        return .{
+            .identity = .{
+                .pid = started.pid,
+                .pgid = started.pgid,
+                .start_token = try std.fmt.allocPrint(self.arena, "{d}", .{started.token}),
+            },
+            .ending = switch (ended.how) {
+                .exited => .{ .exited = ended.status },
+                .signalled => .{ .signalled = ended.status },
+                .timed_out_killed => .{ .timed_out = .{ .after_ms = @intCast(deadline_ms), .signal = ended.status } },
+                .timed_out_unconfirmed => .{ .timed_out_unconfirmed = .{ .after_ms = @intCast(deadline_ms), .signal = ended.status } },
+                .cancelled => .{ .unknown = "the remote helper reported an independent cancellation; query its durable request state to reconcile it" },
+                _ => .{ .unknown = "the remote helper reported an ending this binary does not know" },
+            },
+            .stdout = try self.stdout.render(self.arena),
+            .stderr = try self.stderr.render(self.arena),
+        };
+    }
+};
+
 /// Converts the framed helper reply into the same `Observed` vocabulary the
 /// shell supervisor feeds to the ledger. Exactly one start and one ending are
 /// required; accepting the first of two would make process identity depend on
 /// frame order after a protocol fault.
 pub fn parseHelper(arena: Allocator, bytes: []const u8, deadline_ms: u64) HelperReplyError!Observed {
-    const reply = try wire.decode(arena, bytes);
-    if (reply.failed != null) return error.HelperReportedFailure;
-    if (reply.trailing != 0) return error.TruncatedFrame;
-    if (reply.started.len == 0) return error.HelperDidNotStart;
-    if (reply.started.len != 1 or reply.ended.len > 1) return error.HelperReplyAmbiguous;
-    if (reply.ended.len == 0) return error.HelperDidNotFinish;
-    const started = reply.started[0];
-    const ended = reply.ended[0];
-    return .{
-        .identity = .{
-            .pid = started.pid,
-            .pgid = started.pgid,
-            .start_token = try std.fmt.allocPrint(arena, "{d}", .{started.token}),
-        },
-        .ending = switch (ended.how) {
-            .exited => .{ .exited = ended.status },
-            .signalled => .{ .signalled = ended.status },
-            .timed_out_killed => .{ .timed_out = .{ .after_ms = @intCast(deadline_ms), .signal = ended.status } },
-            .timed_out_unconfirmed => .{ .timed_out_unconfirmed = .{ .after_ms = @intCast(deadline_ms), .signal = ended.status } },
-            .cancelled => .{ .unknown = "the remote helper reported an independent cancellation; query its durable request state to reconcile it" },
-            _ => .{ .unknown = "the remote helper reported an ending this binary does not know" },
-        },
-        .stdout = reply.stdout,
-        .stderr = reply.stderr,
-    };
+    var stream = HelperStream.initWithCeiling(arena, null);
+    try stream.push(bytes);
+    return stream.finish(deadline_ms);
 }
 
 test "helper bytes, digest, capability and reply parser are wired into production" {

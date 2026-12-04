@@ -3,8 +3,8 @@
 //!
 //! libssh2's SCP support runs the remote `scp` binary (`scp -f/-t`) over an exec
 //! channel — servers without the scp binary installed (common on minimal images;
-//! OpenSSH 9+ no longer ships it by default) fail. This module needs only a
-//! POSIX shell + `base64`.
+//! OpenSSH 9+ no longer ships it by default) fail. A shell can carry a
+//! resumed file on one binary channel or use base64-encoded slices.
 //!
 //! **Nothing here holds a file.** `pushFile` reads its source a slice at a time
 //! and `pullFile` asks for one byte range at a time, so the peak is the slice
@@ -20,12 +20,8 @@
 //! columns name the algorithm they store, so an MD5 reading could not be
 //! recorded there at all.
 //!
-//! **Everything takes an `Executor`.** The exec channel is the only thing this
-//! module needs, and taking the abstraction rather than a live `*Ssh` is what
-//! lets the probe, the verification and the publish be driven by `Scripted`
-//! against a fake host — which is the only way any of it is provable without a
-//! server. The two `*Ssh` entry points are wrappers, kept because `cmd_sync`
-//! calls them with a client.
+//! Probes, verification and publication use the command executor. Streaming
+//! a resume needs a live channel so a write can be confirmed on that channel.
 //!
 //! **Every value in these scripts is a `shell.Word`.** The paths in this file
 //! are the operator's own arguments, and until this pass they were spliced into
@@ -54,6 +50,9 @@ pub const push_slice = 18 * 1024;
 /// window bookkeeping, and 128 KiB of file is ~174 KiB of base64 — inside that
 /// budget with room to spare.
 pub const pull_slice = 128 * 1024;
+
+pub const Direction = enum { push, pull };
+pub const resume_stream_chunk = Ssh.chunk_bytes;
 
 const encoder = std.base64.standard.Encoder;
 const decoder = std.base64.standard.Decoder;
@@ -115,7 +114,136 @@ pub const Error = Ssh.ExecError || Allocator.Error || error{
     /// The local staging partial is shorter than the offset a resume was told to
     /// continue from. Extending it would fill the gap with zeroes.
     LocalPartialTooShort,
+    LocalPartialLengthChanged,
+    SourceLengthChanged,
+    WriteFailed,
+    ShortSend,
 };
+
+/// Only the explicit U reply permits fallback. It precedes opening the partial
+/// for append. A later failure can leave an unconfirmed tail for the next resume.
+pub fn resumeStreamCommand(arena: Allocator, direction: Direction, path: []const u8, offset: u64, total: u64) ![]const u8 {
+    if (offset > total) return error.ResumeOffsetPastSource;
+    return switch (direction) {
+        .push => std.fmt.allocPrint(arena,
+            \\if ! command -v wc >/dev/null || [ "$(printf xy | head -c 1 2>/dev/null)" != x ]; then printf U; exit 0; fi
+            \\p={[path]f}
+            \\[ -f "$p" ] || exit 44
+            \\pos={[start]d}
+            \\size=$(wc -c < "$p") || exit 45
+            \\[ "$size" -eq "$pos" ] || exit 46
+            \\if [ "$pos" -eq {[total]d} ]; then printf R; exit; fi
+            \\exec 3>> "$p" || exit 42
+            \\printf R || exit 42
+            \\while [ "$pos" -lt {[total]d} ]; do
+            \\  n=$(({[total]d} - pos))
+            \\  [ "$n" -le {[chunk]d} ] || n={[chunk]d}
+            \\  head -c "$n" >&3 || exit 42
+            \\  pos=$((pos + n))
+            \\  size=$(wc -c < "$p") || exit 45
+            \\  [ "$size" -eq "$pos" ] || exit 46
+            \\  printf A || exit 42
+            \\done
+        , .{ .path = shell.word(path), .start = offset, .total = total, .chunk = resume_stream_chunk }),
+        .pull => std.fmt.allocPrint(arena,
+            \\if ! command -v wc >/dev/null || [ "$(printf xy | tail -c +2 2>/dev/null)" != y ]; then printf U; exit 0; fi
+            \\p={[path]f}
+            \\[ -f "$p" ] || exit 44
+            \\exec 3< "$p" || exit 45
+            \\size=$(wc -c < "$p") || exit 45
+            \\[ "$size" -eq {[total]d} ] || exit 47
+            \\printf R || exit 45
+            \\exec tail -c +{[first]d} <&3
+        , .{ .path = shell.word(path), .first = @as(u128, offset) + 1, .total = total }),
+    };
+}
+
+fn finishResumeChannel(channel: Ssh.FileChannel, direction: Direction) Error!void {
+    switch (try channel.finish()) {
+        0 => {},
+        44 => return error.RemoteFileMissing,
+        45 => return error.RemoteReadFailed,
+        46 => return error.RemotePartialLengthChanged,
+        47 => return error.SourceLengthChanged,
+        else => return if (direction == .push) error.RemoteWriteFailed else error.RemoteReadFailed,
+    }
+}
+
+pub fn resumeStream(
+    client: *Ssh,
+    arena: Allocator,
+    io: std.Io,
+    direction: Direction,
+    local_path: []const u8,
+    remote_path: []const u8,
+    offset: u64,
+    total: u64,
+    observer: Ssh.Observer,
+    moved: *Ssh.Moved,
+) Error!?u64 {
+    moved.* = .{ .expected = total, .arrived = offset };
+    const command = try resumeStreamCommand(arena, direction, remote_path, offset, total);
+    defer arena.free(command);
+    const file = std.Io.Dir.cwd().openFile(io, local_path, .{
+        .mode = if (direction == .pull and offset < total) .read_write else .read_only,
+    }) catch return error.LocalFileFailed;
+    defer file.close(io);
+    const len = file.length(io) catch return error.LocalFileFailed;
+    switch (direction) {
+        .push => if (len != total) return error.SourceLengthChanged,
+        .pull => if (len != offset) return error.LocalPartialLengthChanged,
+    }
+
+    const channel = try client.openFileChannel(command);
+    defer channel.deinit();
+    const has_input = direction == .push and total > offset;
+    if (!has_input) try channel.endInput();
+    var marker: [1]u8 = undefined;
+    if (try channel.read(&marker) == 0) {
+        try finishResumeChannel(channel, direction);
+        return error.RemoteReplyMalformed;
+    }
+    if (marker[0] == 'U') {
+        if (has_input) try channel.endInput();
+        if (try channel.read(&marker) != 0) return error.RemoteReplyMalformed;
+        try finishResumeChannel(channel, direction);
+        return null;
+    }
+    if (marker[0] != 'R') return error.RemoteReplyMalformed;
+
+    const buffer = try arena.alloc(u8, @intCast(@min(total - offset, resume_stream_chunk)));
+    defer arena.free(buffer);
+    while (moved.arrived < total) {
+        const chunk = buffer[0..@min(buffer.len, total - moved.arrived)];
+        switch (direction) {
+            .push => {
+                const n = file.readPositionalAll(io, chunk, moved.arrived) catch return error.LocalFileFailed;
+                if (n != chunk.len) return error.ShortSend;
+                try channel.writeAll(chunk);
+                if (chunk.len == total - moved.arrived) try channel.endInput();
+                if (try channel.read(&marker) == 0) {
+                    try finishResumeChannel(channel, direction);
+                    return error.ShortSend;
+                }
+                if (marker[0] != 'A') return error.RemoteReplyMalformed;
+            },
+            .pull => {
+                var filled: usize = 0;
+                while (filled < chunk.len) {
+                    const n = try channel.read(chunk[filled..]);
+                    if (n == 0) return error.ShortReceive;
+                    filled += n;
+                }
+                file.writePositionalAll(io, chunk, moved.arrived) catch return error.LocalFileFailed;
+            },
+        }
+        moved.arrived += chunk.len;
+        try observer.offer(chunk, moved.arrived, total);
+    }
+    if (try channel.read(&marker) != 0) return error.RemoteReplyMalformed;
+    try finishResumeChannel(channel, direction);
+    return moved.arrived;
+}
 
 /// The POSIX parent of a remote path. Remote paths are interpreted by the
 /// remote shell, so local platform path rules do not belong here.
@@ -494,48 +622,11 @@ pub fn truncateRemote(
     if (now != len) return error.RemoteTruncateFailed;
 }
 
-/// Renames a staged partial over its destination on the host.
-///
-/// `mv -f` is POSIX `rename(2)` within one filesystem: the destination is
-/// replaced whole or not at all, and a failure leaves what was there. That is
-/// what makes it the publish step — every byte before it went to the partial, so
-/// until this runs the destination is untouched by construction rather than by
-/// care.
-///
-/// **`no_clobber` is a different primitive, not an option on that one.** POSIX
-/// `mv` has no non-replacing form: `mv -n` is a GNU/BSD extension, absent from
-/// busybox and from macOS's own `mv` before it was added, and it is implemented
-/// as a check followed by a rename — which is the shape a no-clobber promise
-/// exists to avoid. `ln` is the POSIX primitive that refuses an existing
-/// destination *in the kernel*: `link(2)` is specified to fail with `EEXIST`,
-/// and it decides a race between two publishes rather than reporting on one.
-/// The staged partial is then unlinked, leaving one name for one inode, which is
-/// exactly what a rename would have left.
-///
-/// **Telling "occupied" from "this host cannot link".** `ln` exits 1 for both,
-/// so the script asks a second question — and asks it *in the same exec*, which
-/// is the whole difference between this and the check-then-rename it replaces.
-/// There the read licenses a write and a race makes the write wrong. Here the
-/// write already happened, or already did not, atomically; the read only labels
-/// which. A destination created or removed in the microseconds between the two
-/// can mislabel the answer, and cannot make the publish wrong.
-///
-/// Exit 47 is "something occupies the destination" and 48 is "the link did not
-/// happen and nothing occupies it". 48 is deliberately not narrowed to "no hard
-/// link support": `ln`'s reason is only in its stderr, which is locale
-/// dependent, and `abortTransfer` already refuses to diagnose a host from its
-/// error text. What 48 proves is the part that matters — that the destination is
-/// not what refused — so it is reported as a failure of the mechanism and never
-/// as a conflict.
-///
-/// `-e` follows symlinks, so `-L` is asked as well: a dangling symlink at the
-/// destination is a name `ln` refuses and `[ -e ]` alone would call absent.
-///
-/// A failed `rm -f` does not turn a successful publish into a reported failure.
-/// The link landed, so the artifact is at the destination under its own name;
-/// claiming failure would send an operator looking for bytes that are there. The
-/// leftover sits under the documented `.terminus-part` suffix, where every other
-/// interrupted transfer leaves one.
+/// Plain mv and ln treat a directory operand as a container, which would publish
+/// a sibling's staging name inside it and report success for the wrong path.
+/// Choose primitives that address exactly one name. Classify link failures
+/// only after attempting the atomic operation, so a directory racing the
+/// publish cannot turn a no-clobber refusal into a write inside it.
 pub fn publishRemote(
     executor: Executor,
     arena: Allocator,
@@ -544,18 +635,24 @@ pub fn publishRemote(
     no_clobber: bool,
 ) Error!void {
     if (!no_clobber) {
-        const cmd = try std.fmt.allocPrint(
-            arena,
-            "mv -f {[part]f} {[dest]f}",
-            .{ .part = shell.word(partial_path), .dest = shell.word(dest_path) },
-        );
+        const cmd = try std.fmt.allocPrint(arena,
+            \\if command -v perl >/dev/null 2>&1; then
+            \\  exec perl -e 'rename($ARGV[0], $ARGV[1]) or die $!' -- {[part]f} {[dest]f}
+            \\fi
+            \\exec mv -fT {[part]f} {[dest]f}
+        , .{ .part = shell.word(partial_path), .dest = shell.word(dest_path) });
         const r = try executor.exec(arena, cmd);
         if (r.exit_code != 0) return error.PublishFailed;
         return;
     }
 
     const cmd = try std.fmt.allocPrint(arena,
-        \\if ln {[part]f} {[dest]f} 2>/dev/null; then rm -f {[part]f}; exit 0; fi
+        \\if command -v link >/dev/null 2>&1; then
+        \\  link {[part]f} {[dest]f}
+        \\else
+        \\  ln -T {[part]f} {[dest]f}
+        \\fi
+        \\if [ $? -eq 0 ]; then rm -f {[part]f}; exit 0; fi
         \\if [ -e {[dest]f} ] || [ -L {[dest]f} ]; then exit 47; fi
         \\exit 48
     , .{ .part = shell.word(partial_path), .dest = shell.word(dest_path) });

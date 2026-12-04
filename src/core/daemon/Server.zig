@@ -1,23 +1,9 @@
-//! The Terminus daemon: a small local process that keeps SSH connections
-//! warm so repeated CLI calls skip the ~2s TCP+handshake+auth cost.
-//!
-//! Lifecycle is designed around "no leftover processes":
-//! * Single instance: binding the unix socket is the lock. If the address
-//!   is in use, another daemon is already serving — exit immediately.
-//! * Idle suicide: a watchdog thread exits the process after `idle_exit`
-//!   with no requests in flight. A later CLI uses direct SSH until the operator
-//!   starts pooling again.
-//! * Stale sockets: on startup, an existing-but-dead socket file (bind
-//!   fails, connect also fails) is deleted and rebound.
-//! * The socket file is removed on every exit path.
-//!
-//! Each client connection gets its own thread, so ping/status/stop stay
-//! responsive while a long exec is in flight. SSH sessions are one-shot:
-//! holding the async-I/O mutex across libssh2's blocking handshake wedged the
-//! first pooled request for minutes on Windows while later one-shot requests
-//! completed normally.
+//! Local Unix-socket daemon. SSH connections belong to individual CLI sockets.
+//! A file lock serializes listener startup, stale-socket recovery and cleanup.
+//! Each client runs on its own thread; the watchdog bounds idle and stuck work.
 const std = @import("std");
 const protocol = @import("protocol.zig");
+const Instance = @import("Instance.zig");
 const Ssh = @import("../ssh/Client.zig");
 const currentPid = @import("../proc.zig").currentPid;
 
@@ -38,6 +24,7 @@ fn envNs(environ: *std.process.Environ.Map, name: []const u8, default: i96) i96 
 
 var last_activity_ns: std.atomic.Value(i64) = .init(0);
 var active_requests: std.atomic.Value(i64) = .init(0);
+var endpoints_removed: std.atomic.Value(bool) = .init(false);
 
 pub fn socketPath(arena: std.mem.Allocator, environ: *std.process.Environ.Map) ![]u8 {
     const home = environ.get("USERPROFILE") orelse environ.get("HOME") orelse
@@ -45,18 +32,11 @@ pub fn socketPath(arena: std.mem.Allocator, environ: *std.process.Environ.Map) !
     return std.fs.path.join(arena, &.{ home, ".terminus", "daemon.sock" });
 }
 
-/// Records the daemon's pid so `daemon restart --force` can hard-kill a
-/// wedged instance without going through the (possibly hung) socket.
+/// The identity record lets force recovery bypass a wedged socket.
 pub fn pidFilePath(arena: std.mem.Allocator, environ: *std.process.Environ.Map) ![]u8 {
     const home = environ.get("USERPROFILE") orelse environ.get("HOME") orelse
         return error.NoHomeDirectory;
     return std.fs.path.join(arena, &.{ home, ".terminus", "daemon.pid" });
-}
-
-fn writePidFile(io: std.Io, path: []const u8) void {
-    var buffer: [16]u8 = undefined;
-    const text = std.fmt.bufPrint(&buffer, "{d}", .{currentPid()}) catch return;
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text }) catch {};
 }
 
 fn nowNs(io: std.Io) i64 {
@@ -70,7 +50,19 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, environ
     try Ssh.initialize();
     const path = try socketPath(arena, environ);
     const pid_path = try pidFilePath(arena, environ);
-    std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?) catch {};
+    const dir = std.fs.path.dirname(path).?;
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    // Keep stale-socket recovery and shutdown cleanup exclusive across daemon starts.
+    const lock_path = try std.fs.path.join(arena, &.{ dir, "daemon.lock" });
+    const lock = std.Io.Dir.cwd().createFile(io, lock_path, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }) catch |err| switch (err) {
+        error.WouldBlock => return,
+        else => return err,
+    };
+    defer lock.close(io);
     const idle_ns = envNs(environ, "TERMINUS_DAEMON_IDLE_SECS", default_idle_exit_ns);
     const request_max_ns = envNs(environ, "TERMINUS_DAEMON_REQUEST_MAX_SECS", default_request_max_ns);
 
@@ -97,8 +89,12 @@ fn isLive(io: std.Io, path: []const u8) bool {
 }
 
 fn serve(io: std.Io, gpa: std.mem.Allocator, server: *std.Io.net.Server, path: []const u8, pid_path: []const u8, idle_ns: i96, request_max_ns: i96) !void {
+    defer server.deinit(io);
+    endpoints_removed.store(false, .monotonic);
     last_activity_ns.store(nowNs(io), .monotonic);
-    writePidFile(io, pid_path);
+    errdefer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    try Instance.publish(io, pid_path);
+    errdefer std.Io.Dir.cwd().deleteFile(io, pid_path) catch {};
 
     // Watchdog: exits the whole process on idle (or wedge, see above).
     // process.exit skips defers, so it removes the socket + pid files itself.
@@ -115,8 +111,14 @@ fn serve(io: std.Io, gpa: std.mem.Allocator, server: *std.Io.net.Server, path: [
         thread.detach();
     }
 
-    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    removeEndpoints(io, path, pid_path);
+}
+
+fn removeEndpoints(io: std.Io, path: []const u8, pid_path: []const u8) void {
+    // A stop request and the watchdog can finish together.
+    if (endpoints_removed.swap(true, .acq_rel)) return;
     std.Io.Dir.cwd().deleteFile(io, pid_path) catch {};
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
 }
 
 fn watchdogMain(io: std.Io, path: []const u8, pid_path: []const u8, idle_ns: i96, request_max_ns: i96) void {
@@ -125,16 +127,14 @@ fn watchdogMain(io: std.Io, path: []const u8, pid_path: []const u8, idle_ns: i96
         const idle: i96 = nowNs(io) - last_activity_ns.load(.monotonic);
         const active = active_requests.load(.monotonic);
         if (active == 0 and idle > idle_ns) {
-            std.Io.Dir.cwd().deleteFile(io, path) catch {};
-            std.Io.Dir.cwd().deleteFile(io, pid_path) catch {};
+            removeEndpoints(io, path, pid_path);
             std.process.exit(0);
         }
         // In-flight requests hold the daemon open — unless nothing has
         // started or finished for so long that the transport is presumed
         // wedged (later CLIs fall back to direct SSH).
         if (active > 0 and idle > request_max_ns) {
-            std.Io.Dir.cwd().deleteFile(io, path) catch {};
-            std.Io.Dir.cwd().deleteFile(io, pid_path) catch {};
+            removeEndpoints(io, path, pid_path);
             std.process.exit(1);
         }
     }
@@ -145,8 +145,7 @@ fn connectionMain(io: std.Io, gpa: std.mem.Allocator, stream_value: std.Io.net.S
     defer stream.close(io);
     const stop = handleConnection(io, gpa, &stream) catch false;
     if (stop) {
-        std.Io.Dir.cwd().deleteFile(io, path) catch {};
-        std.Io.Dir.cwd().deleteFile(io, pid_path) catch {};
+        removeEndpoints(io, path, pid_path);
         std.process.exit(0);
     }
 }
@@ -167,14 +166,33 @@ fn handleConnection(
     var write_buffer: [1 << 16]u8 = undefined;
     var writer = stream.writer(io, &write_buffer);
 
-    while (true) {
+    return serveRequests(io, gpa, &reader.interface, &writer.interface, SshDialer{});
+}
+
+const SshDialer = struct {
+    const Connection = Ssh;
+    fn open(_: @This(), request: protocol.Request) RunError!Ssh {
+        return connectFor(request);
+    }
+};
+
+fn serveRequests(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+    dialer: anytype,
+) !bool {
+    var live: ?struct { key: [32]u8, client: @TypeOf(dialer).Connection } = null;
+    defer if (live) |*last| last.client.deinit();
+    requests: while (true) {
         // Per-request arena: request/response buffers die with the request. It
         // owns the frame payload too, so it must outlive the parse below.
         var request_arena = std.heap.ArenaAllocator.init(gpa);
         defer request_arena.deinit();
         const arena = request_arena.allocator();
 
-        const payload = protocol.readFrame(&reader.interface, arena) catch |err| {
+        const payload = protocol.readFrame(reader, arena) catch |err| {
             // A framing error cannot be resynchronised — the stream position is
             // no longer known, so reading on would turn one bad frame into a
             // run of them. Say so once and end the connection. This is also the
@@ -182,7 +200,7 @@ fn handleConnection(
             // header, it gets one framed refusal terminated by the newline it
             // is delimiting on, and it falls back to direct SSH rather than
             // waiting for a reply that would never come.
-            respondError(&writer.interface, @errorName(err), false) catch {};
+            respondError(writer, @errorName(err), false) catch {};
             return false;
         } orelse return false;
         if (payload.len == 0) continue;
@@ -194,13 +212,13 @@ fn handleConnection(
         }
 
         const request = protocol.parseMessage(protocol.Request, arena, payload) catch |err| {
-            try respondError(&writer.interface, @errorName(err), false);
+            try respondError(writer, @errorName(err), false);
             continue;
         };
 
         switch (request.op) {
             .ping => {
-                try protocol.writeMessage(&writer.interface, protocol.Response{
+                try protocol.writeMessage(writer, protocol.Response{
                     .v = protocol.version,
                     .ok = true,
                     .pid = currentPid(),
@@ -208,54 +226,58 @@ fn handleConnection(
                 continue;
             },
             .stop => {
-                try protocol.writeMessage(&writer.interface, protocol.Response{
+                try protocol.writeMessage(writer, protocol.Response{
                     .v = protocol.version,
                     .ok = true,
                 });
                 return true;
             },
-            // Establish the session this request's authority permits, and answer
-            // whether it was permitted. Nothing is run, so a refusal here is a
-            // refusal to connect and nothing more — which is the whole point: the
-            // caller has not opened an operation yet, so there is no ledger row to
-            // settle and no scope to hold.
-            .authorise => {
-                if (authorise(io, request)) |_| {
-                    try protocol.writeMessage(&writer.interface, protocol.Response{
-                        .v = protocol.version,
-                        .ok = true,
-                        .pid = currentPid(),
-                    });
-                } else |err| {
-                    try respondError(&writer.interface, refusalText(err), false);
-                }
-                continue;
-            },
-            .exec => {},
+            .authorise, .exec => {},
         }
 
+        const key = request.connectionKey();
+        if (live) |*previous| {
+            if (!std.crypto.timing_safe.eql([32]u8, previous.key, key)) {
+                previous.client.deinit();
+                live = null;
+            }
+        }
         var retained: Ssh.Retained = .{};
-        // Whether the command reached a channel. Set inside `execRequest` at the
-        // one line where the answer changes, so a refusal before the dial can be
-        // settled as the proven non-execution it is instead of an unknown.
-        var sent = false;
-        const result = execRequest(io, arena, request, &retained, &sent) catch |err| {
-            try respondError(&writer.interface, refusalText(err), sent);
-            continue;
+        const result = while (true) {
+            const reused = live != null;
+            if (!reused) {
+                const client = dialer.open(request) catch |err| {
+                    try respondError(writer, refusalText(err), false);
+                    continue :requests;
+                };
+                live = .{ .key = key, .client = client };
+            }
+            if (request.op == .authorise) {
+                try protocol.writeMessage(writer, protocol.Response{ .v = protocol.version, .ok = true, .pid = currentPid() });
+                continue :requests;
+            }
+            break runOn(&live.?.client, arena, request, &retained) catch |err| {
+                live.?.client.deinit();
+                live = null;
+                // No exec request can have reached the host before channel open.
+                const could_have_run = err != error.ChannelOpenFailed;
+                if (reused and !could_have_run) continue;
+                try respondError(writer, refusalText(err), could_have_run);
+                continue :requests;
+            };
         };
-
         const response = protocol.execResponse(
             result,
             if (request.output == .retained) retained else null,
         );
 
-        protocol.writeMessage(&writer.interface, response) catch |err| switch (err) {
+        protocol.writeMessage(writer, response) catch |err| switch (err) {
             // Only a `.whole` request can get here: `.retained` output is
             // bounded by `Ssh.output_ceiling` and a comptime assertion in
             // `protocol` holds its widest encoding under the frame. Refused by
             // name and never shortened — a `.whole` caller asked for every byte
             // precisely because it is going to verify a digest over them.
-            error.FrameTooLarge => try respondTooLarge(&writer.interface, response),
+            error.FrameTooLarge => try respondTooLarge(writer, response),
             else => return err,
         };
     }
@@ -306,25 +328,6 @@ pub fn refusalText(err: RunError) []const u8 {
     };
 }
 
-/// Runs one exec on an independent SSH connection, so concurrent CLI calls stay
-/// independent and no async-I/O lock spans a blocking libssh2 call.
-///
-/// `retained` carries the accounting for a `.retained` request and is left at
-/// its zero value for a `.whole` one, which takes no digest.
-fn execRequest(
-    io: std.Io,
-    arena: std.mem.Allocator,
-    request: protocol.Request,
-    retained: *Ssh.Retained,
-    sent: *bool,
-) RunError!Ssh.ExecResult {
-    _ = io;
-    var client = try connectFor(request);
-    defer client.deinit();
-    sent.* = true;
-    return runOn(&client, arena, request, retained);
-}
-
 /// The one place the daemon chooses an output discipline.
 ///
 /// `.retained` goes through `Ssh.execRetained`, which applies
@@ -333,7 +336,7 @@ fn execRequest(
 /// everything, which keeps every byte by contract, and so a command printing ten
 /// gigabytes cost the daemon ten gigabytes.
 fn runOn(
-    client: *Ssh,
+    client: anytype,
     arena: std.mem.Allocator,
     request: protocol.Request,
     retained: *Ssh.Retained,
@@ -346,13 +349,6 @@ fn runOn(
         // immediate EOF.
         .retained => client.execRetained(arena, request.command, null, retained),
     };
-}
-
-/// Opens the session a request's authority permits, without running anything.
-fn authorise(io: std.Io, request: protocol.Request) RunError!void {
-    _ = io;
-    var client = try connectFor(request);
-    client.deinit();
 }
 
 fn connectFor(request: protocol.Request) !Ssh {
@@ -472,6 +468,100 @@ fn requestWith(trust: protocol.Request.Trust) protocol.Request {
         .auth = .{ .password = "hunter2" },
         .trust = trust,
     };
+}
+
+test "one CLI socket reuses one authenticated SSH connection until authority changes or exec fails" {
+    const Counts = struct { opens: i32 = 0, closes: usize = 0, commands: usize = 0 };
+    const Dialer = struct {
+        counts: *Counts,
+        const Connection = struct {
+            counts: *Counts,
+            id: i32,
+
+            fn deinit(self: *@This()) void {
+                self.counts.closes += 1;
+            }
+
+            fn exec(self: *@This(), _: std.mem.Allocator, command: []const u8) Ssh.ExecError!Ssh.ExecResult {
+                self.counts.commands += 1;
+                if (std.mem.eql(u8, command, "lost")) return error.ReadFailed;
+                if (std.mem.eql(u8, command, "stale") and self.id == 5) return error.ChannelOpenFailed;
+                if (std.mem.eql(u8, command, "refused")) return error.ChannelOpenFailed;
+                if (std.mem.eql(u8, command, "startup")) return error.ExecFailed;
+                return .{ .exit_code = self.id, .stdout = &.{}, .stderr = &.{} };
+            }
+
+            fn execRetained(self: *@This(), arena: std.mem.Allocator, command: []const u8, _: ?Ssh.InputStream, _: *Ssh.Retained) Ssh.ExecError!Ssh.ExecResult {
+                return self.exec(arena, command);
+            }
+        };
+
+        fn open(self: @This(), request: protocol.Request) RunError!Connection {
+            self.counts.opens += 1;
+            if (request.auth == .none) return error.AuthMissing;
+            return .{ .counts = self.counts, .id = self.counts.opens };
+        }
+    };
+    const t = std.testing;
+    var frames: std.Io.Writer.Allocating = .init(t.allocator);
+    defer frames.deinit();
+    var request = requestWith(.{ .pins = &.{.{ .key_type = "rsa", .fingerprint = "first" }} });
+    request.op = .authorise;
+    try protocol.writeMessage(&frames.writer, request);
+    request.op = .exec;
+    request.command = "one";
+    try protocol.writeMessage(&frames.writer, request);
+    request.output = .retained;
+    request.command = "two";
+    try protocol.writeMessage(&frames.writer, request);
+    request.trust = .{ .pins = &.{.{ .key_type = "rsa", .fingerprint = "replacement" }} };
+    try protocol.writeMessage(&frames.writer, request);
+    const auth = request.auth;
+    request.auth = .none;
+    try protocol.writeMessage(&frames.writer, request);
+    request.auth = auth;
+    request.command = "lost";
+    try protocol.writeMessage(&frames.writer, request);
+    request.command = "next";
+    try protocol.writeMessage(&frames.writer, request);
+    for ([_][]const u8{ "stale", "refused", "refused", "warm", "startup", "next", "lost", "last" }) |command| {
+        request.command = command;
+        try protocol.writeMessage(&frames.writer, request);
+    }
+
+    var counts: Counts = .{};
+    var frames_in: std.Io.Reader = .fixed(frames.written());
+    var replies: std.Io.Writer.Allocating = .init(t.allocator);
+    defer replies.deinit();
+    try t.expect(!try serveRequests(t.io, t.allocator, &frames_in, &replies.writer, Dialer{ .counts = &counts }));
+    try t.expectEqual(11, counts.opens);
+    try t.expectEqual(10, counts.closes);
+    try t.expectEqual(15, counts.commands);
+
+    var reply_arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer reply_arena.deinit();
+    const arena = reply_arena.allocator();
+    var replies_in: std.Io.Reader = .fixed(replies.written());
+    const Reply = union(enum) { exit: i32, unsent: []const u8, unknown: []const u8 };
+    const expected = [_]Reply{
+        .{ .exit = 0 },                     .{ .exit = 1 },                     .{ .exit = 1 },  .{ .exit = 2 },
+        .{ .unsent = "AuthMissing" },       .{ .unknown = "ReadFailed" },       .{ .exit = 5 },  .{ .exit = 6 },
+        .{ .unsent = "ChannelOpenFailed" }, .{ .unsent = "ChannelOpenFailed" }, .{ .exit = 9 },  .{ .unknown = "ExecFailed" },
+        .{ .exit = 10 },                    .{ .unknown = "ReadFailed" },       .{ .exit = 11 },
+    };
+    for (expected) |want| {
+        const payload = (try protocol.readFrame(&replies_in, arena)).?;
+        const reply = try protocol.parseMessage(protocol.Response, arena, payload);
+        try t.expectEqual(want == .exit, reply.ok);
+        switch (want) {
+            .exit => |id| try t.expectEqual(id, reply.exitCode),
+            .unsent, .unknown => |message| {
+                try t.expectEqualStrings(message, reply.@"error".?);
+                try t.expectEqual(want == .unknown, reply.dialled);
+            },
+        }
+    }
+    try t.expectEqual(null, try protocol.readFrame(&replies_in, arena));
 }
 
 test "gate: the daemon's lookup answers by key type and never invents an authority" {

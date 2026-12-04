@@ -110,8 +110,8 @@ pub const usage =
     \\`completed_unverified`, never `published`.
     \\
     \\`--no-clobber` refuses to replace an existing destination, and refuses it in
-    \\the kernel rather than by looking first: the publish becomes `ln` then an
-    \\unlink on the host, and an atomic non-replacing rename locally.
+    \\the kernel: publication uses a hard link on the host and a non-replacing
+    \\rename locally. A replacing push requires Perl's rename or mv -T.
     \\
     \\A failed transfer keeps its destination: the next transfer aimed there is
     \\refused until somebody says what to do about the leftovers. There are two
@@ -119,13 +119,14 @@ pub const usage =
     \\interrupted transfer from its confirmed offset and discards nothing.
     \\`--restart` releases a *settled failure*'s hold and starts over in the same
     \\transaction. Each refuses what the other is for.
+    \\Resume older relative local destinations from their original directory.
     \\
     \\Without `--mode`, recognized executables (ELF, PE, Mach-O, or a `#!`
     \\script) land as 755; other files land as 644.
     \\
 ;
 
-pub const Verb = enum { push, pull };
+pub const Verb = Core.transfer.Direction;
 
 /// Suffix of the staging file, beside the destination. Shared by both
 /// directions so an operator finds leftovers under one name.
@@ -264,6 +265,8 @@ const Run = struct {
     checkpoint: i64,
     /// Where the artifact lands, on whichever machine publishes it.
     dest_path: []const u8,
+    /// An adopted checkpoint can predate absolute local destination keys.
+    committed_path: ?[]const u8 = null,
     /// Where the bytes are staged. Everything writes here; only the publish
     /// touches `dest_path`.
     partial_path: []const u8,
@@ -284,10 +287,8 @@ const Run = struct {
     /// host could not report an mtime — verification is unaffected, resume is
     /// not available.
     identified: bool = false,
-    /// The source's size as the host reported it. A pull needs it for the exec
-    /// backend, which asks for one byte range at a time and so has to know
-    /// where the file ends.
-    remote_size: u64 = 0,
+    /// The probed size bounds both ends of an offset stream.
+    source_size: u64 = 0,
     /// Where this run's first byte goes. Zero on a fresh transfer and on a
     /// resume whose verdict was `start_over`.
     resume_from: u64 = 0,
@@ -376,7 +377,11 @@ pub fn run(ctx: *Cli.Ctx, verb: Verb, raw_args: []const []const u8) !void {
     const owner_token = Store.policy.ownerToken(&store, ctx.arena, ctx.io, ctx.now) catch |err|
         Cli.storeFatal(&store, err);
 
-    const dest_path = dst;
+    const dest_path = switch (verb) {
+        .push => dst,
+        .pull => localDestination(ctx.io, ctx.arena, dst) catch |err|
+            fatal("cannot resolve local pull destination '{s}': {s}", .{ dst, @errorName(err) }),
+    };
     const partial_path = try std.fmt.allocPrint(ctx.arena, "{s}{s}", .{ dest_path, partial_suffix });
     const summary = try std.fmt.allocPrint(ctx.arena, "{t} {s} -> {s}", .{ verb, src, dst });
 
@@ -432,10 +437,7 @@ pub fn run(ctx: *Cli.Ctx, verb: Verb, raw_args: []const []const u8) !void {
 
     // A transfer's blast radius is the path it publishes to, which is what
     // makes two transfers aimed at one directory see each other and a transfer
-    // invisible to work elsewhere on the host. A local destination given
-    // relatively is a weaker key than an absolute one — two pulls run from
-    // different directories into `out.bin` would not collide here — and the
-    // live-destination index is what still refuses that pair.
+    // invisible to work elsewhere on the host.
     const begin_opts: Core.execution.BeginOptions = .{
         .server_id = resolved.server.id,
         .server_name = resolved.server.name,
@@ -511,10 +513,8 @@ pub fn run(ctx: *Cli.Ctx, verb: Verb, raw_args: []const []const u8) !void {
     // being displaced must no longer be able to affect the host.
     const checkpoint = switch (way) {
         .supersede => restarted_checkpoint.?,
-        .fresh => transfers.create(
-            &store,
-            plan.forRequest(execution.id(), ctx.now),
-        ) catch |err| fatalCreate(err, &execution, &store, ctx.arena, dest_side, dest_path),
+        .fresh => createCheckpoint(&store, ctx.io, ctx.arena, plan.forRequest(execution.id(), ctx.now)) catch |err|
+            fatalCreate(err, &execution, &store, ctx.arena, dest_side, dest_path),
         .adopt => |held| adopt: {
             execution.adoptCheckpoint(held.id, held.request_id) catch |err|
                 fatalAdopt(err, &execution, held, dest_path);
@@ -731,6 +731,7 @@ fn probeLocalSource(r: *Run) void {
         .{ r.source_path, @errorName(err) },
     );
     const sha = r.ctx.arena.dupe(u8, reading.sha256) catch fatal("out of memory", .{});
+    r.source_size = reading.size;
 
     transfers.recordSourceIdentity(
         r.store,
@@ -779,7 +780,7 @@ fn probeRemoteSource(r: *Run) void {
                 r.source_path, @errorName(err), r.client.errorMessage(),
             }),
         };
-    r.remote_size = reading.size;
+    r.source_size = reading.size;
 
     // No `sha256sum`, no `shasum -a 256`. The transfer can still deliver; it
     // cannot be verified, and it must not declare a digest it has no way of
@@ -842,6 +843,13 @@ const Observed = struct {
 /// reading of whatever has landed since.
 fn resumeFrom(r: *Run) void {
     const row = readCheckpoint(r);
+    if (r.verb == .pull) {
+        r.dest_path = localDestination(r.ctx.io, r.ctx.arena, row.dest_path) catch |err|
+            fatal("cannot resolve the checkpoint destination '{s}': {s}", .{ row.dest_path, @errorName(err) });
+        r.partial_path = localDestination(r.ctx.io, r.ctx.arena, row.partial_path) catch |err|
+            fatal("cannot resolve the checkpoint staging path '{s}': {s}", .{ row.partial_path, @errorName(err) });
+        r.committed_path = row.dest_path;
+    }
 
     // `probing`'s predecessors are `planned` and `paused` and nothing else, so a
     // row adopted in `probing` or `transferring` cannot be probed where it
@@ -985,6 +993,7 @@ fn observeForResume(r: *Run, confirmed: u64) Observed {
                 "cannot read local file '{s}' ({s})",
                 .{ r.source_path, @errorName(err) },
             );
+            if (pass) |source| r.source_size = source.size;
             const remote = Core.transfer.remotePartial(
                 r.executor(),
                 r.ctx.arena,
@@ -1031,7 +1040,7 @@ fn observeForResume(r: *Run, confirmed: u64) Observed {
                     r.source_path, @errorName(err), r.client.errorMessage(),
                 }),
             };
-            r.remote_size = reading.size;
+            r.source_size = reading.size;
             const pass = Core.transfer.readLocalFile(
                 r.ctx.io,
                 r.ctx.arena,
@@ -1216,11 +1225,8 @@ const scp_cannot_resume = "scp cannot resume: libssh2 offers send64 and recv2, w
 /// channel never opened — which is the case it exists for, a host with no scp
 /// binary.
 ///
-/// Above offset zero scp is not attempted at all, and the reason travels with
-/// the result rather than being left for a caller to work out. `--via scp` with
-/// `--resume` was already refused at the top of `run`, so the only way here is
-/// an unpinned resume, which gets the backend that can do the job and a sentence
-/// saying why it had no alternative.
+/// A binary resume falls back only on an explicit capability refusal before
+/// any write. Pinning exec selects the existing base64 slice protocol.
 fn stream(r: *Run, via: ?[]const u8, mode: u32) Streamed {
     const want_exec = via != null and std.mem.eql(u8, via.?, "exec");
     const pinned_scp = via != null and std.mem.eql(u8, via.?, "scp");
@@ -1239,9 +1245,28 @@ fn stream(r: *Run, via: ?[]const u8, mode: u32) Streamed {
         }
     }
 
+    var reason: ?[]const u8 = if (resuming) scp_cannot_resume else null;
+    if (resuming and via == null) {
+        const push = r.verb == .push;
+        const bytes = Core.transfer.resumeStream(
+            r.client,
+            r.ctx.arena,
+            r.ctx.io,
+            r.verb,
+            if (push) r.source_path else r.partial_path,
+            if (push) r.partial_path else r.source_path,
+            r.resume_from,
+            r.source_size,
+            progress.observer(),
+            &moved,
+        ) catch |err| abortTransfer(r, &progress, err, moved, "exec");
+        if (bytes) |n| return finishStream(r, &progress, n, "exec", scp_cannot_resume ++ "; resumed over a binary stream");
+        reason = scp_cannot_resume ++ "; host lacks a binary stream tool, used base64 slices";
+    }
+
     const bytes = execAttempt(r, &progress, &moved, mode) catch |err|
         abortTransfer(r, &progress, err, moved, "exec");
-    return finishStream(r, &progress, bytes, "exec", if (resuming) scp_cannot_resume else null);
+    return finishStream(r, &progress, bytes, "exec", reason);
 }
 
 fn scpAttempt(r: *Run, progress: *Progress, moved: *Core.Ssh.Moved, mode: u32) Core.Ssh.TransferError!u64 {
@@ -1290,7 +1315,7 @@ fn execAttempt(r: *Run, progress: *Progress, moved: *Core.Ssh.Moved, mode: u32) 
             r.source_path,
             r.partial_path,
             r.resume_from,
-            r.remote_size,
+            r.source_size,
             progress.observer(),
             moved,
         ),
@@ -1551,7 +1576,7 @@ fn publish(r: *Run, verified: bool) Outcome {
             // The host answered, and its answer was that the rename failed.
             // The destination holds what it held.
             error.PublishFailed => {
-                r.setState(.failed_publish, "the host's rename reported failure");
+                r.setState(.failed_publish, "the host could not rename the staging file onto the exact destination; a replacing push requires Perl's rename or mv -T");
                 return .failed_publish;
             },
             // The answer was lost. The rename may have landed, so this is not a
@@ -1680,7 +1705,7 @@ fn settle(r: *Run, outcome: Outcome, streamed: Streamed) void {
         r.ctx.arena,
         r.requestId(),
         .completed,
-        publishedEffect(r.verb, r.dest_path, observed),
+        publishedEffect(r.verb, r.committed_path orelse r.dest_path, observed),
         r.ctx.now,
     ) catch |err| Cli.receiptFatal(r.requestId(), err, r.execution.status.text());
 
@@ -1754,6 +1779,67 @@ const WayIn = union(enum) {
     adopt: transfers.Holder,
 };
 
+/// Resolve the existing parent, including symlinks and the caller's cwd. A
+/// rename addresses the final directory entry itself, even when it is a link.
+pub fn localDestination(io: std.Io, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const leaf = std.fs.path.basename(path);
+    if (leaf.len == 0 or std.fs.path.isSep(path[path.len - 1]) or
+        std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, ".."))
+        return error.ExpectedFileName;
+    const parent = std.fs.path.dirname(path) orelse ".";
+    const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, parent, arena);
+    return std.fs.path.join(arena, &.{ absolute, leaf });
+}
+
+pub fn destinationHolder(
+    store: *Store,
+    io: std.Io,
+    arena: std.mem.Allocator,
+    side: transfers.DestSide,
+    dest: []const u8,
+) !?transfers.Holder {
+    if (side != .local) return transfers.findHolder(store, arena, side, dest);
+    const leaf = std.fs.path.basename(dest);
+    var matched: ?[]const u8 = null;
+    for (try transfers.heldLocalPaths(store, arena)) |stored| {
+        const stored_leaf = std.fs.path.basename(stored);
+        const exact = std.mem.eql(u8, stored_leaf, leaf);
+        // On these platforms case sensitivity can vary by volume/directory.
+        // Require the recorded spelling before adopting a case-only match.
+        if (!exact) {
+            switch (@import("builtin").os.tag) {
+                .windows, .macos => if (!std.unicode.wtf8ValidateSlice(stored_leaf) or
+                    !std.unicode.wtf8ValidateSlice(leaf) or
+                    !std.os.windows.eqlIgnoreCaseWtf8(stored_leaf, leaf)) continue,
+                else => continue,
+            }
+        }
+        // Old relative rows did not record their cwd. As before, recovery of
+        // those rows is relative to the directory from which it is requested.
+        const candidate = localDestination(io, arena, stored) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.ExpectedFileName => continue,
+            else => return err,
+        };
+        if (!std.mem.eql(u8, std.fs.path.dirname(candidate).?, std.fs.path.dirname(dest).?)) continue;
+        if (!exact) return error.DestinationHeldWithDifferentCase;
+        if (matched != null) return error.MultipleCheckpointsHoldLocalDestination;
+        matched = stored;
+    }
+    return transfers.findHolder(store, arena, side, matched orelse return null);
+}
+
+pub fn createCheckpoint(store: *Store, io: std.Io, arena: std.mem.Allocator, opts: transfers.CreateOptions) !i64 {
+    if (opts.dest_side != .local) return transfers.create(store, opts);
+    // A legacy spelling and a case-only alias can be different SQLite keys.
+    // Keep their lookup and the insert under the same writer lock.
+    try store.db.exec("BEGIN IMMEDIATE");
+    errdefer store.db.exec("ROLLBACK") catch |err| std.log.err("pull checkpoint rollback failed: {t}", .{err});
+    if (try destinationHolder(store, io, arena, .local, opts.dest_path) != null) return error.DestinationHeld;
+    const id = try transfers.create(store, opts);
+    try store.db.exec("COMMIT");
+    return id;
+}
+
 /// Reads the holder once and decides which way in the caller asked for.
 ///
 /// Every reading that is not one of the three exits here. A held path is a
@@ -1777,8 +1863,8 @@ fn wayIn(
     want_restart: bool,
     want_no_clobber: bool,
 ) WayIn {
-    const holder = transfers.findHolder(store, ctx.arena, dest_side, dest_path) catch |err|
-        Cli.storeFatal(store, err);
+    const holder = destinationHolder(store, ctx.io, ctx.arena, dest_side, dest_path) catch |err|
+        fatal("cannot identify the checkpoint holding '{s}': {s}", .{ dest_path, @errorName(err) });
     const held = holder orelse {
         // `--resume` with nothing to resume is a refusal, not a fresh start. An
         // operator who asked to continue an interrupted transfer and is silently
@@ -2066,7 +2152,7 @@ fn fatalCreate(
             // is not "nobody holds it": saying so would describe a path as
             // contested by nothing while the index has just refused it, so the
             // failure is named beside the refusal it could not word.
-            const found = transfers.findHolder(store, arena, dest_side, dest_path) catch |read_err| fatal(
+            const found = destinationHolder(store, execution.io, arena, dest_side, dest_path) catch |read_err| fatal(
                 "refused: another transfer is standing on '{s}'; nothing was sent. Which one could not be read back ({s}) — 'terminus request ls' will show it",
                 .{ dest_path, @errorName(read_err) },
             );

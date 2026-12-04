@@ -70,7 +70,7 @@ pub fn openDiagnosed(path: [:0]const u8, refusal: ?*migrate.Refusal) OpenError!S
     errdefer db.close();
     try migrate.checkBeforeApply(&db, refusal);
     try db.enableWal();
-    try migrate.apply(&db);
+    try migrate.applyDiagnosed(&db, refusal);
     return .{ .db = db };
 }
 

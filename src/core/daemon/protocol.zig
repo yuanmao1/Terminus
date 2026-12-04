@@ -118,6 +118,22 @@ pub const Request = struct {
     /// writer is.
     trust: Trust = .none,
 
+    /// Hash the canonical wire representation so the reusable session owns no
+    /// request-arena slices or plaintext credentials. Only execution-specific
+    /// fields are neutralised; a new authority field participates by default.
+    pub fn connectionKey(request: Request) [32]u8 {
+        var authority = request;
+        authority.op = .authorise;
+        authority.command = "";
+        authority.output = .whole;
+        var buffer: [512]u8 = undefined;
+        var hash: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .init(&buffer);
+        // Its only sink is an infallible in-memory hash.
+        std.json.Stringify.value(authority, .{}, &hash.writer) catch unreachable;
+        hash.writer.flush() catch unreachable;
+        return hash.hasher.finalResult();
+    }
+
     /// Why a list rather than one pin: the key type is not known until the host
     /// presents a key, so the caller sends every pin it has for the endpoint and
     /// the far side looks up by type. That also keeps
@@ -135,10 +151,7 @@ pub const Request = struct {
 
         pub const Pin = struct {
             key_type: []const u8,
-            /// Base64 SHA-256 as OpenSSH prints it. A public value, so it is
-            /// also safe to put in the connection pool's key — which it must
-            /// be, or a request bearing one pin could be served a connection
-            /// opened under another.
+            /// Base64 SHA-256 as OpenSSH prints it.
             fingerprint: []const u8,
         };
     };
@@ -171,13 +184,9 @@ pub const Response = struct {
     v: u32,
     ok: bool,
     @"error": ?[]const u8 = null,
-    /// For a refusal: whether the daemon had established an SSH session when it
-    /// failed.
-    ///
-    /// `false` means it had not — the command provably never left this machine,
-    /// so the caller may settle a proven failure and leave the scope free.
-    /// `true`, or an absent field from an older peer, means the outcome is
-    /// unknown and the caller must settle `indeterminate`.
+    /// For a refusal, whether the command could have reached the host.
+    /// Connection, authentication and channel-open failures all precede the
+    /// SSH exec request, even when the session was already authenticated.
     ///
     /// The default is the safe direction on purpose. A daemon that does not send
     /// this field is one whose refusals must keep being treated as unknown, and

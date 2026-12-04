@@ -402,6 +402,17 @@ fn waitTicking(io: std.Io, child: *std.process.Child, tick: ?Pump.Tick) @TypeOf(
     return waiter.result;
 }
 
+/// The child inherits the working directory and environment. An explicit store
+/// selection must travel in argv so the server alias resolves in that same store.
+pub fn transferArgv(storage: *[7][]const u8, command: [5][]const u8, db_override: ?[]const u8) []const []const u8 {
+    storage[0..command.len].* = command;
+    if (db_override) |path| {
+        storage[command.len..].* = .{ "--db", path };
+        return storage;
+    }
+    return storage[0..command.len];
+}
+
 /// `p` 与 `g`:提示两个路径,然后**作为子进程**跑 `terminus push/pull`。
 ///
 /// **子进程而不是进程内直接调那个传输命令,而这不是风格选择。**
@@ -420,6 +431,7 @@ fn runTransfer(
     tick: ?Pump.Tick,
     server_name: []const u8,
     action: Escape.Action,
+    db_override: ?[]const u8,
 ) MenuEnd {
     const pushing = action == .push;
     var editor: Escape.LineEdit = .{};
@@ -446,13 +458,14 @@ fn runTransfer(
         Console.writeDirect(ctx.io, "\r\n\r\n找不到本程序的路径,无法启动传输。\r\n");
         return pause(ctx, local, tick);
     };
-    const argv = [_][]const u8{
+    var argv_storage: [7][]const u8 = undefined;
+    const argv = transferArgv(&argv_storage, .{
         exe,
         if (pushing) "push" else "pull",
         server_name,
         paths.first,
         paths.second,
-    };
+    }, db_override);
 
     // **把终端整个还给子进程。** 它是个普通命令,按行输出;在 raw 模式下
     // (`DISABLE_NEWLINE_AUTO_RETURN` 开着)它画出来的东西会往右下角爬。
@@ -461,7 +474,7 @@ fn runTransfer(
     Console.setChildOwnsCtrlC(true);
     defer Console.setChildOwnsCtrlC(false);
 
-    var child = std.process.spawn(ctx.io, .{ .argv = &argv }) catch |err| {
+    var child = std.process.spawn(ctx.io, .{ .argv = argv }) catch |err| {
         var msg: [160]u8 = undefined;
         Console.writeDirect(ctx.io, std.fmt.bufPrint(
             &msg,
@@ -620,7 +633,7 @@ pub fn run(ctx: *Cli.Ctx, mode: Mode, raw_args: []const []const u8) !void {
         .attach => attach_usage,
     };
     const parsed = Cli.parseArgs(ctx, raw_args);
-    if (parsed.boolean("json")) fatal(
+    if (ctx.out.format == .json or parsed.boolean("json")) fatal(
         "交互会话的 stdout 是字节流,不能是 JSON;--json 在这里没有意义",
         .{},
     );
@@ -658,12 +671,6 @@ pub fn run(ctx: *Cli.Ctx, mode: Mode, raw_args: []const []const u8) !void {
                 try installTmuxIfMissing(ctx, &store, &parsed, executor, resolved.server.name);
             const chosen = chooseSession(ctx, executor, resolved.server.name, target.session);
             session_name = chosen;
-            // 把 pane 日志接回来,理由和 `read` 那边完全相同。`write` 为了不让
-            // 输入的回显进日志,会把它停掉,并且只等下一次 `read` 接回;人在
-            // 那之前 attach 进来,他敲的一切就都不在日志里 —— 而下面那句
-            // "本会话输出会写入远端 pane 日志"成了假话。验收实测。
-            Core.Tmux.resumeLog(executor, ctx.arena, chosen) catch |err|
-                fatal("无法恢复会话 '{s}' 的 pane 日志: {s}", .{ chosen, @errorName(err) });
             const tname = try Core.Tmux.targetName(ctx.arena, chosen);
             // `-t '=<name>'` —— 两层意思,少一层都错。
             //
@@ -746,12 +753,6 @@ pub fn run(ctx: *Cli.Ctx, mode: Mode, raw_args: []const []const u8) !void {
     // 说这一声。
     defer Console.abortHandled();
 
-    switch (execution.submitted() catch |err|
-        Cli.receiptFatal(execution.id(), err, "connecting")) {
-        .submitted => {},
-        .refused => fatal("交互会话在提交时被拒绝;对账 request {s}", .{execution.id()}),
-    }
-
     // 租约,**只有 `attach` 取**,范围是会话的争用范围。
     //
     // 作用只有一个:人在会话里时 `session rm` 与 `job kill` 会被拒绝。
@@ -807,6 +808,19 @@ pub fn run(ctx: *Cli.Ctx, mode: Mode, raw_args: []const []const u8) !void {
         Cli.registerClaim(&store, resolved.server.id, claim.scope, execution.id(), label);
     }
     defer _ = Cli.releaseClaimReporting();
+
+    // 先持有租约以挡住后来的 write，再检查已经提交的 write。两项都通过
+    // 才能恢复 pane 日志，否则可能把另一方刻意隐藏的输入回显写回日志。
+    switch (execution.submitted() catch |err|
+        Cli.receiptFatal(execution.id(), err, "connecting")) {
+        .submitted => {},
+        .refused => |blocker| refuseBlocked(ctx, blocker),
+    }
+    if (session_name) |label| {
+        Core.Tmux.resumeLog(.{ .direct = &client }, ctx.arena, label) catch |err|
+            fatal("无法恢复会话 '{s}' 的 pane 日志: {s}", .{ label, @errorName(err) });
+    }
+
     const tick: ?Pump.Tick = if (lease_tick) |*lt|
         .{ .context = lt, .call = LeaseTick.call }
     else
@@ -859,6 +873,7 @@ pub fn run(ctx: *Cli.Ctx, mode: Mode, raw_args: []const []const u8) !void {
                     tick,
                     resolved.server.name,
                     action,
+                    parsed.flag("db") orelse ctx.db_override,
                 )) {
                     .resume_session => {
                         resumeSession(&local, &pty);

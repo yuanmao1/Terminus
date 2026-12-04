@@ -15,7 +15,7 @@ Most shell tools give agents one-shot command execution. Terminus gives them a d
 - **Cursor reads** — `read --from-cursor` returns only new output since last read; long tasks become fire-then-poll.
 - **Per-server memory** — agents store and recall facts about servers (deploy paths, quirks, task state) across conversations.
 - **Stable `--json`** everywhere; remote exit codes pass through.
-- **Connection daemon** — repeated calls reuse a pooled SSH connection (~0.6s instead of ~2.3s); the daemon exits itself after 5 idle minutes and never leaves processes behind.
+- **Connection daemon** — serial commands on the same CLI socket reuse its authenticated SSH connection. Changing the endpoint, credentials or host-key pins requires fresh authentication. The daemon exits after 5 idle minutes by default. Windows uses direct SSH by default.
 
 ## Quick start
 

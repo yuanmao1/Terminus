@@ -726,7 +726,10 @@ test "gate: checkpoint rows are never destroyed by the migration that recreates 
             var db = try Db.open(scratch.path);
             defer db.close();
             try migrate.applyUpTo(&db, 10);
-            try db.exec(
+            try migrate.checkBeforeApply(&db, null);
+            var peer = try Db.open(scratch.path);
+            defer peer.close();
+            try peer.exec(
                 \\INSERT INTO operations
                 \\  (request_id, schema_version, server_name, kind, status, created_at, updated_at)
                 \\VALUES ('01LEGACYREQUEST0000000000', 1, 'legacy', 'transfer_push', 'created', 100, 100);
@@ -736,6 +739,10 @@ test "gate: checkpoint rows are never destroyed by the migration that recreates 
                 \\VALUES ('01LEGACYREQUEST0000000000', 1, 'push', '/srv/app/out.bin',
                 \\        '/srv/app/out.bin.terminus-part', 1048576, 4096, 'paused', 100, 100);
             );
+            var refusal: migrate.Refusal = undefined;
+            try t.expectError(error.CheckpointsWouldBeDropped, migrate.applyDiagnosed(&db, &refusal));
+            try t.expectEqual(@as(i64, 1), refusal.checkpoints_would_be_dropped.rows);
+            try t.expectEqual(@as(i64, 10), refusal.checkpoints_would_be_dropped.version);
         }
 
         var refusal: migrate.Refusal = undefined;
@@ -794,13 +801,20 @@ test "gate: a live pre-v12 lease stops the open rather than being voided" {
             var db = try Db.open(scratch.path);
             defer db.close();
             try migrate.applyUpTo(&db, 11);
-            try db.exec(
+            try migrate.checkBeforeApply(&db, null);
+            var peer = try Db.open(scratch.path);
+            defer peer.close();
+            try peer.exec(
                 \\INSERT INTO servers (id, name, host, port, username, created_at, updated_at)
                 \\VALUES (1, 'legacy', '10.0.0.1', 22, 'ubuntu', 100, 100);
                 \\INSERT INTO leases
                 \\  (server_id, scope_kind, scope_key, owner_token, acquired_at, renewed_at, expires_at)
                 \\VALUES (1, 'job', 'deploy', '01MACHINEPROFILE000000000', 100, 100, 100000);
             );
+            var refusal: migrate.Refusal = undefined;
+            try t.expectError(error.LiveLeasesCannotBeReowned, migrate.applyDiagnosed(&db, &refusal));
+            try t.expectEqual(@as(i64, 1), refusal.live_leases_cannot_be_reowned.rows);
+            try t.expectEqual(@as(i64, 11), refusal.live_leases_cannot_be_reowned.version);
         }
 
         var refusal: migrate.Refusal = undefined;

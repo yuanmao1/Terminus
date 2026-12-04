@@ -32,7 +32,6 @@ const op_state = @import("store/op_state.zig");
 const scope_mod = @import("store/scope.zig");
 const ids = @import("store/ids.zig");
 const supervisor = @import("supervisor.zig");
-const digest = @import("digest.zig");
 const Executor = @import("exec.zig").Executor;
 const Ssh = @import("ssh/Client.zig");
 
@@ -1224,9 +1223,7 @@ pub const Execution = struct {
 
     /// Moves to `connecting`. Call immediately before dialing.
     pub fn connecting(self: *Execution) Error!void {
-        try operations.advance(self.store, self.id(), .connecting, self.now());
-        self.status = .connecting;
-        _ = try receipts.append(self.store, .{
+        try self.advanceWithReceipt(.{
             .request_id = self.id(),
             .kind = .connect,
             .status = .connecting,
@@ -1487,9 +1484,7 @@ pub const Execution = struct {
 
     /// Records a confirmed remote process.
     pub fn remoteStarted(self: *Execution, identity: supervisor.Identity) Error!void {
-        try operations.advance(self.store, self.id(), .remote_started, self.now());
-        self.status = .remote_started;
-        _ = try receipts.append(self.store, .{
+        try self.advanceWithReceipt(.{
             .request_id = self.id(),
             .kind = .remote_start,
             .status = .remote_started,
@@ -1500,6 +1495,18 @@ pub const Execution = struct {
             .remote_start_token = identity.start_token,
             .observed_at = self.now(),
         });
+    }
+
+    // Recovery needs the observation that justified the state transition.
+    fn advanceWithReceipt(self: *Execution, observation: receipts.Observation) Error!void {
+        const next = observation.status.?;
+        try self.store.db.exec("BEGIN IMMEDIATE");
+        errdefer self.store.db.exec("ROLLBACK") catch {};
+        try operations.advanceLocked(self.store, self.id(), next, observation.observed_at);
+        const seq = try receipts.nextSeqLocked(self.store, self.id());
+        _ = try receipts.insertLocked(self.store, observation, seq);
+        try self.store.db.exec("COMMIT");
+        self.status = next.toStatus();
     }
 
     /// Settles with explicit evidence.
@@ -2496,12 +2503,11 @@ fn runHelperCommand(
         .refused => |blocker| return .{ .refused = blocker },
     }
 
-    var wire_output: Ssh.Retained = .{};
-    const result = executor.execRetained(
-        execution.arena,
+    var stream: supervisor.HelperStream = .init(execution.arena);
+    const helper_exit = executor.execTo(
         try supervisor.guardedRemoteHelperCommand(execution.arena),
         .{ .source = &reader, .accepted = &accepted },
-        &wire_output,
+        &stream,
     ) catch |err| {
         const why = try std.fmt.allocPrint(
             execution.arena,
@@ -2519,11 +2525,11 @@ fn runHelperCommand(
         } };
     };
 
-    const observed = supervisor.parseHelper(execution.arena, result.stdout, deadline_ms) catch |err| {
+    const observed = stream.finish(deadline_ms) catch |err| {
         // Exit 126 is reserved by the integrity guard above. It proves the
         // user's command was never started, so do not turn a named refusal
         // into an indeterminate attempt that blocks the scope.
-        if (result.exit_code == 126 and result.stdout.len == 0) {
+        if (helper_exit == 126 and stream.isEmpty()) {
             _ = try execution.settle(.{ .exited = .{ .exit_code = 126 } }, .{});
             return .{ .ran = .{
                 .status = execution.status,
@@ -2554,20 +2560,17 @@ fn runHelperCommand(
     };
 
     if (observed.identity) |identity| try execution.remoteStarted(identity);
-    const application_output: Ssh.Retained = .{
-        .stdout = passed(observed.stdout),
-        .stderr = passed(observed.stderr),
-    };
+    const application_output = stream.passed();
     _ = try execution.settle(terminalFor(observed.ending, execution.status), .{
         .stdout = .{
             .bytes = @intCast(application_output.stdout.bytes),
             .sha256 = application_output.stdout.sha256[0..],
-            .truncated = false,
+            .truncated = application_output.stdout.truncated,
         },
         .stderr = .{
             .bytes = @intCast(application_output.stderr.bytes),
             .sha256 = application_output.stderr.sha256[0..],
-            .truncated = false,
+            .truncated = application_output.stderr.truncated,
         },
         .remote_pid = if (observed.identity) |i| i.pid else null,
         .remote_pgid = if (observed.identity) |i| i.pgid else null,
@@ -2662,12 +2665,6 @@ pub fn launchDetachedHelperCommand(
         .identity = null,
         .output = launcher_output,
     } };
-}
-
-fn passed(bytes: []const u8) Ssh.Passed {
-    var sha256: [digest.hex_len]u8 = undefined;
-    _ = digest.hex(bytes, &sha256);
-    return .{ .bytes = bytes.len, .sha256 = sha256, .truncated = false };
 }
 
 /// How a transport loss reads when the command was being fed input.

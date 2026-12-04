@@ -79,6 +79,7 @@ const std = @import("std");
 const fatal = Cli.fail;
 const Cli = @import("cli.zig");
 const Core = @import("../core/core.zig");
+const sync_pull = @import("../core/sync_pull.zig");
 const Store = Core.Store;
 /// The shared source reader the text-level gates in this tree use. See the gate
 /// at the bottom of this file.
@@ -284,7 +285,12 @@ pub fn run(ctx: *Cli.Ctx, raw_args: []const []const u8) !void {
 
     const summary = switch (verb) {
         .push => try push(ctx, &execution, executor, &client, src, dst, excludes, dry_run, parsed.boolean("delete")),
-        .pull => try pull(ctx, &execution, executor, &client, src, dst, excludes, dry_run),
+        .pull => pull(ctx, &execution, executor, &client, src, dst, excludes, dry_run) catch |err| switch (err) {
+            error.StagingDirectoryExists => fatal("cannot publish to '{s}': '{s}' already exists there. Check for an active pull or files left by an interrupted one", .{ dst, sync_pull.staging }),
+            error.RollbackFailed => fatal("could not fully restore '{s}'; original files are retained in '{s}/{s}/old'", .{ dst, dst, sync_pull.staging }),
+            error.StagingCleanupFailed => fatal("could not clean up '{s}/{s}'; inspect the destination and staging files", .{ dst, sync_pull.staging }),
+            else => fatal("sync pull into '{s}' failed: {s}", .{ dst, @errorName(err) }),
+        },
     };
 
     const elapsed_ns = started.durationTo(std.Io.Timestamp.now(ctx.io, .awake)).nanoseconds;
@@ -360,7 +366,31 @@ const Summary = struct {
     files: u64,
     bytes: u64,
     verified: bool,
+
+    fn fromProbe(output: []const u8) error{InvalidProbeOutput}!Summary {
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, output, "\r\n"), '\n');
+        const files = try probeCount(lines.next());
+        const bytes = try probeCount(lines.next());
+        if (lines.next() != null) return error.InvalidProbeOutput;
+        return .{ .files = files, .bytes = bytes, .verified = false };
+    }
+
+    fn probeCount(line: ?[]const u8) error{InvalidProbeOutput}!u64 {
+        const digits = std.mem.trim(u8, line orelse return error.InvalidProbeOutput, " \t\r");
+        for (digits) |c| if (!std.ascii.isDigit(c)) return error.InvalidProbeOutput;
+        return std.fmt.parseUnsigned(u64, digits, 10) catch error.InvalidProbeOutput;
+    }
 };
+
+test "pull preview accepts zero and refuses malformed remote counts" {
+    const t = std.testing;
+    const preview = try Summary.fromProbe(" 0\r\n4096\r\n");
+    try t.expectEqual(0, preview.files);
+    try t.expectEqual(4096, preview.bytes);
+    for ([_][]const u8{ "", "2", "x\n5", "2\nx", "0\n0\nextra", "1\n18446744073709551616" }) |output| {
+        try t.expectError(error.InvalidProbeOutput, Summary.fromProbe(output));
+    }
+}
 
 fn parseExcludes(ctx: *Cli.Ctx, flag: ?[]const u8) []const []const u8 {
     const text = flag orelse return &.{};
@@ -402,7 +432,7 @@ pub fn localStagingPath(arena: std.mem.Allocator, environ: *std.process.Environ.
     return std.fs.path.join(arena, &.{ root, name });
 }
 
-fn md5File(ctx: *Cli.Ctx, path: []const u8) !struct { hex: []const u8, bytes: u64 } {
+fn md5File(ctx: *Cli.Ctx, path: []const u8) ![]const u8 {
     const file = std.Io.Dir.cwd().openFile(ctx.io, path, .{}) catch |err|
         fatal("cannot read staged archive '{s}': {s}", .{ path, @errorName(err) });
     defer file.close(ctx.io);
@@ -424,7 +454,7 @@ fn md5File(ctx: *Cli.Ctx, path: []const u8) !struct { hex: []const u8, bytes: u6
     }
     var digest: [16]u8 = undefined;
     hasher.final(&digest);
-    return .{ .hex = try std.fmt.allocPrint(ctx.arena, "{x}", .{&digest}), .bytes = total };
+    return std.fmt.allocPrint(ctx.arena, "{x}", .{&digest});
 }
 
 /// One `--exclude` argument for the remote `tar`, as exactly one shell word.
@@ -446,8 +476,12 @@ fn md5File(ctx: *Cli.Ctx, path: []const u8) !struct { hex: []const u8, bytes: u6
 /// Built with `concat` and not a format template, so the pattern goes into a
 /// value and never into text: there is no placeholder here to get wrong.
 pub fn excludeArg(arena: std.mem.Allocator, pattern: []const u8) ![]const u8 {
-    const value = try std.mem.concat(arena, u8, &.{ "--exclude=*", pattern, "*" });
+    const value = try std.mem.concat(arena, u8, &.{ "--exclude=", try exclusionGlob(arena, pattern) });
     return std.fmt.allocPrint(arena, "{f}", .{Core.shell.word(value)});
+}
+
+fn exclusionGlob(arena: std.mem.Allocator, pattern: []const u8) ![]const u8 {
+    return std.mem.concat(arena, u8, &.{ "*", pattern, "*" });
 }
 
 /// The script the host runs to unpack a staged archive.
@@ -507,11 +541,40 @@ pub fn archiveScript(
 }
 
 /// The script a `pull --dry-run` runs: a count and a size, and no write anywhere.
-pub fn probeScript(arena: std.mem.Allocator, remote_dir: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(arena,
+pub fn probeScript(arena: std.mem.Allocator, remote_dir: []const u8, excludes: []const []const u8) ![]const u8 {
+    var script: std.Io.Writer.Allocating = .init(arena);
+    defer script.deinit();
+    try script.writer.print(
         \\[ -d {[dir]f} ] || exit {[missing]d}
-        \\cd -- {[dir]f} && find . -type f | wc -l && du -sb . | cut -f1
+        \\cd -- {[dir]f} || exit 1
+        \\if find . -prune -printf '' >/dev/null 2>&1; then
+        \\  set -- -printf '%s\n'
+        \\else
+        \\  set -- -exec sh -c 'for file do wc -c < "$file" || exit 1; done' sh '{{}}' +
+        \\fi
+        \\{{ find .
     , .{ .dir = Core.shell.word(remote_dir), .missing = missing_dir_exit });
+    for (excludes) |pattern| {
+        const glob = try exclusionGlob(arena, pattern);
+        try script.writer.print(" -path {f} -prune -o", .{Core.shell.word(glob)});
+    }
+    // A POSIX pipeline reports only its last command's status. The producer
+    // sends the final marker only after find and all its counting jobs succeed.
+    try script.writer.writeAll(
+        \\ -type f "$@" && printf 'done\n'; } | (
+        \\  files=0 bytes=0
+        \\  while read -r size; do
+        \\    case "$size" in
+        \\      done) printf '%s\n%s\n' "$files" "$bytes"; exit 0 ;;
+        \\      ''|*[!0-9]*) exit 1 ;;
+        \\    esac
+        \\    files=$((files + 1))
+        \\    bytes=$((bytes + size))
+        \\  done
+        \\  exit 1
+        \\)
+    );
+    return script.toOwnedSlice();
 }
 
 /// Local tree → staged tar file → streaming SCP/exec → remote `tar -x` → md5 verify.
@@ -581,8 +644,7 @@ fn push(
     archive_writer.interface.flush() catch fatal("tar flush failed", .{});
     archive_file.close(ctx.io);
     archive_open = false;
-    const archive = try md5File(ctx, local_tmp);
-    const md5_hex = archive.hex;
+    const md5_hex = try md5File(ctx, local_tmp);
 
     // Stage the archive remotely (scp, or base64-over-exec when the server has
     // no scp binary). Still before submission: this writes one temp file and
@@ -614,15 +676,14 @@ fn push(
     }
 }
 
-/// Remote `tar -c` → streaming SCP/exec to a staged file → std.tar extract → md5 verify.
+/// Verify the downloaded tar before publishing its entries on the local filesystem.
 ///
 /// The operation covers the **remote** half: the host is asked to tar a directory
 /// into `/tmp` and report its digest, and that script's exit status is the
 /// verdict. The download and the local extract that follow write this machine's
 /// filesystem, which is not a remote effect and is not what this row is about —
-/// so the row is `mutating = false` and holds no barrier. Two concurrent pulls
-/// into one local directory are therefore not guarded against each other; that
-/// gap is older than this change and is not closed here.
+/// so the row is `mutating = false` and holds no barrier. The local staging
+/// directory serializes publication into the same destination.
 fn pull(
     ctx: *Cli.Ctx,
     execution: *Core.execution.Execution,
@@ -634,16 +695,12 @@ fn pull(
     dry_run: bool,
 ) !Summary {
     if (dry_run) {
-        const script = try probeScript(ctx.arena, remote_dir);
+        const script = try probeScript(ctx.arena, remote_dir, excludes);
         switch (remoteAct(execution, executor, script)) {
             .refused => |blocker| reportBlocked(blocker),
             .ran => |verdict| switch (verdict) {
-                .completed => |out| {
-                    var lines = std.mem.splitScalar(u8, std.mem.trim(u8, out, " \n\r"), '\n');
-                    const files = std.fmt.parseInt(u64, std.mem.trim(u8, lines.next() orelse "0", " \r"), 10) catch 0;
-                    const bytes = std.fmt.parseInt(u64, std.mem.trim(u8, lines.next() orelse "0", " \r"), 10) catch 0;
-                    return .{ .files = files, .bytes = bytes, .verified = false };
-                },
+                .completed => |out| return Summary.fromProbe(out) catch
+                    fatal("invalid sync preview from '{s}': expected a file count and a byte count on separate lines", .{remote_dir}),
                 .nonzero => |answer| if (answer.exit_code == missing_dir_exit)
                     fatal("remote directory '{s}' does not exist", .{remote_dir})
                 else
@@ -696,33 +753,20 @@ fn pull(
             .{ remote_tmp, @errorName(err) },
         );
 
-    const archive = try md5File(ctx, local_tmp);
-    const local_md5 = archive.hex;
+    const local_md5 = try md5File(ctx, local_tmp);
     const verified = std.mem.eql(u8, local_md5, remote_md5);
     if (!verified) fatal("transfer corrupted: remote md5 {s} != local {s}", .{ remote_md5, local_md5 });
 
-    std.Io.Dir.cwd().createDirPath(ctx.io, local_dir) catch |err|
-        fatal("cannot create '{s}': {s}", .{ local_dir, @errorName(err) });
-    var dir = std.Io.Dir.cwd().openDir(ctx.io, local_dir, .{ .iterate = true }) catch
-        fatal("cannot open '{s}'", .{local_dir});
+    try std.Io.Dir.cwd().createDirPath(ctx.io, local_dir);
+    const dir = try std.Io.Dir.cwd().openDir(ctx.io, local_dir, .{});
     defer dir.close(ctx.io);
 
-    const archive_file = std.Io.Dir.cwd().openFile(ctx.io, local_tmp, .{}) catch |err|
-        fatal("cannot open staged archive '{s}': {s}", .{ local_tmp, @errorName(err) });
+    const archive_file = try std.Io.Dir.cwd().openFile(ctx.io, local_tmp, .{});
     defer archive_file.close(ctx.io);
     var extract_buffer: [1 << 20]u8 = undefined;
     var tar_reader = archive_file.reader(ctx.io, &extract_buffer);
-    std.tar.extract(ctx.io, dir, &tar_reader.interface, .{}) catch |err|
-        fatal("extract failed: {s}", .{@errorName(err)});
-
-    // Count what we extracted for the summary.
-    var files: u64 = 0;
-    var walker = try dir.walk(ctx.arena);
-    defer walker.deinit();
-    while (walker.next(ctx.io) catch null) |entry| {
-        if (entry.kind == .file) files += 1;
-    }
-    return .{ .files = files, .bytes = archive.bytes, .verified = true };
+    const counts = try sync_pull.apply(ctx.arena, ctx.io, dir, &tar_reader.interface);
+    return .{ .files = counts.files, .bytes = counts.bytes, .verified = true };
 }
 
 /// What a `push --dry-run`'s terminal says, in full.
@@ -741,9 +785,8 @@ pub const dry_run_reason = "--dry-run: the local tree was listed and nothing was
 /// `indeterminate` — an unknown remote outcome, for a run that made no remote
 /// call.
 ///
-/// A `pull --dry-run` does not come here. It really does ask the host something
-/// (`find`, `du`), so it goes out through `remoteAct` like any other act and is
-/// settled by the probe's own exit status.
+/// A pull preview reads remote file metadata, so its terminal records the
+/// probe's actual exit status through `remoteAct`.
 pub fn settleDryRun(execution: *Core.execution.Execution) void {
     _ = execution.settle(.{ .local_abandon = .{ .reason = dry_run_reason } }, .{}) catch |err|
         Cli.receiptFatal(execution.id(), err, execution.status.text());

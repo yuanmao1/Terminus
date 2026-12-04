@@ -10,9 +10,8 @@
 //! reads and decodes them, `Executor` dispatches on the daemon arm, and
 //! `execution.runCommand` settles the row.
 //!
-//! What that leaves reviewed rather than proven is `Server.handleConnection`'s
-//! dispatch — the stub below mirrors one iteration of it — and `Server.runOn`'s
-//! one-line choice between `Ssh.exec` and `Ssh.execRetained`.
+//! The counted transport in `Server.zig` exercises the production request loop
+//! and verifies which commands share an authenticated connection.
 //!
 //! This is the file that answers the question the change exists for: a command
 //! that succeeds with more output than the old frame could carry settles with
@@ -35,7 +34,7 @@ const scratch_dir = ".zig-cache/tmp";
 
 /// A daemon that answers from a fixture instead of a channel.
 ///
-/// **One connection, one wait for input, one reply, and then gone.** Each of
+/// **One exec, one wait for input, one reply, and then gone.** Each of
 /// those is load-bearing, and each replaces a way this hung.
 ///
 /// The first version looped for a second request, and that turned a wire
@@ -87,6 +86,7 @@ const Stub = struct {
     /// The output the fixture "command" produced, as it came off the channel.
     raw: []u8,
     exit_code: i32,
+    acknowledge_authorise: bool = true,
     /// Set by the serving thread, so a gate can assert the daemon really was
     /// asked for a retained run and not a whole one. Read only after the join.
     seen_output: ?protocol.Request.Output = null,
@@ -118,11 +118,17 @@ const Stub = struct {
         const payload = (protocol.readFrame(&framed, arena) catch return) orelse return;
         const request = protocol.parseMessage(protocol.Request, arena, payload) catch return;
         switch (request.op) {
-            .ping => protocol.writeMessage(&writer.interface, protocol.Response{
-                .v = protocol.version,
-                .ok = true,
-                .pid = 4242,
-            }) catch return,
+            .ping => {
+                const reply: protocol.Response = .{ .v = protocol.version, .ok = true, .pid = 4242 };
+                protocol.writeMessage(&writer.interface, reply) catch return;
+                if (!stub.acknowledge_authorise) return;
+                reader.interface.toss(framed.seek);
+                const next = reader.interface.peekGreedy(protocol.header_len) catch return;
+                var auth_frame: std.Io.Reader = .fixed(next);
+                const auth_payload = (protocol.readFrame(&auth_frame, arena) catch return) orelse return;
+                const auth = protocol.parseMessage(protocol.Request, arena, auth_payload) catch return;
+                if (auth.op == .authorise) protocol.writeMessage(&writer.interface, reply) catch return;
+            },
             .stop => return,
             // The connection-time authority check. This stub stands in for the
             // socket, not for a host, so there is nothing here to judge and `ok`
@@ -516,7 +522,7 @@ test "gate: a CLI that finds no daemon gets a named refusal, never a hang and ne
 
         proven += 1;
         try t.expectEqual(@as(?u32, null), DaemonClient.pingDaemon(h.io, h.arena, &environ));
-        try t.expectEqual(false, DaemonClient.stopDaemon(h.io, h.arena, &environ));
+        try t.expectEqual(false, try DaemonClient.stopDaemon(h.io, h.arena, &environ));
     }
 
     // (3) The five shapes a peer can produce once the connection is up. The
@@ -588,7 +594,7 @@ test "gate: a CLI that finds no daemon gets a named refusal, never a hang and ne
     // (4) And the shape that is not a failure: a live peer at the path
     // `Server.socketPath` names, found and kept without anything being spawned.
     // Without this the gate would only prove that `acquire` gives up.
-    {
+    for ([_]bool{ true, false }) |acknowledge| {
         proven += 1;
         var environ: std.process.Environ.Map = .init(t.allocator);
         defer environ.deinit();
@@ -604,6 +610,7 @@ test "gate: a CLI that finds no daemon gets a named refusal, never a hang and ne
             .path = sock,
             .raw = &.{},
             .exit_code = 0,
+            .acknowledge_authorise = acknowledge,
         };
         defer stub.deinit();
         defer std.Io.Dir.cwd().deleteFile(h.io, sock) catch {};
@@ -618,11 +625,12 @@ test "gate: a CLI that finds no daemon gets a named refusal, never a hang and ne
         })) {
             .ok => |client| {
                 var open = client;
-                open.deinit();
+                defer open.deinit();
+                try t.expect(acknowledge);
             },
             .unavailable => |reason| {
-                std.debug.print("\nacquire refused a live daemon: {s}\n", .{reason});
-                return error.AcquireRefusedALiveDaemon;
+                try t.expect(!acknowledge);
+                try t.expectEqualStrings("daemon connection lost during SSH authorisation", reason);
             },
             // The stub answers `authorise` with `ok`, so reaching this arm means
             // the connection-time authority check has started refusing a daemon
@@ -635,7 +643,7 @@ test "gate: a CLI that finds no daemon gets a named refusal, never a hang and ne
         }
     }
 
-    try t.expectEqual(@as(usize, 8), proven);
+    try t.expectEqual(@as(usize, 9), proven);
 
     // Bounded, and asserted rather than assumed. Nothing above sleeps and
     // nothing retries, so this is generous by three orders of magnitude — what

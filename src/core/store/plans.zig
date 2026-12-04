@@ -35,6 +35,7 @@ pub const Error = Db.Error || error{
     OperationAlreadyStarted,
     OperationAlreadyAttached,
     OperationServerMismatch,
+    OperationMutationMismatch,
     PreviousPhaseBlocked,
     PreviousPhaseIndeterminate,
     MutationNeedsApproval,
@@ -60,6 +61,19 @@ pub const RunStatus = enum {
 
     pub fn text(status: RunStatus) []const u8 {
         return @tagName(status);
+    }
+
+    fn including(current: RunStatus, phase: PhaseStatus) RunStatus {
+        const next: RunStatus = switch (phase) {
+            .pending, .submitted => .running,
+            inline else => |s| @field(RunStatus, @tagName(s)),
+        };
+        if (next == .indeterminate) return next;
+        return switch (current) {
+            .indeterminate, .failed, .timed_out, .cancelled => current,
+            .running => if (next == .completed) current else next,
+            .created, .completed => next,
+        };
     }
 };
 
@@ -220,11 +234,18 @@ pub fn getRun(store: *Store, arena: Allocator, run_id: []const u8) (Error || All
     };
 }
 
+fn requireRun(store: *Store, run_id: []const u8) Error!void {
+    var stmt = try store.db.prepare("SELECT 1 FROM plan_runs WHERE run_id = ?1");
+    defer stmt.deinit();
+    try stmt.bindText(1, run_id);
+    if (!try stmt.step()) return error.UnknownRun;
+}
+
 pub fn createPhase(store: *Store, opts: CreatePhaseOptions) Error!i64 {
     if (opts.phase_index < 0 or opts.attempt_no != 1) return error.InvalidPhaseOrder;
     try store.db.exec("BEGIN IMMEDIATE");
     errdefer store.db.exec("ROLLBACK") catch {};
-    if (try getRun(store, std.heap.page_allocator, opts.run_id) == null) return error.UnknownRun;
+    try requireRun(store, opts.run_id);
 
     // The schema permits attempt_no > 1 for historical compatibility, but the
     // production API does not. This is the no-auto-retry boundary.
@@ -309,7 +330,9 @@ pub fn phases(store: *Store, arena: Allocator, run_id: []const u8) (Error || All
 /// environment variable and cannot be applied to a settled/attached phase.
 pub fn approve(store: *Store, run_id: []const u8, phase_id: []const u8, by: []const u8, now: i64) Error!void {
     if (by.len == 0) return error.ApprovalNotAllowed;
-    const phase = (try getPhase(store, std.heap.page_allocator, run_id, phase_id)) orelse return error.UnknownPhase;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const phase = (try getPhase(store, scratch.allocator(), run_id, phase_id)) orelse return error.UnknownPhase;
     if (!phase.is_mutation or phase.status != .pending or phase.request_id != null) return error.ApprovalNotAllowed;
 
     var stmt = try store.db.prepare(
@@ -338,12 +361,16 @@ pub fn attachOperation(
     try store.db.exec("BEGIN IMMEDIATE");
     errdefer store.db.exec("ROLLBACK") catch {};
 
-    const phase = (try getPhase(store, std.heap.page_allocator, run_id, phase_id)) orelse return error.UnknownPhase;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const phase = (try getPhase(store, arena, run_id, phase_id)) orelse return error.UnknownPhase;
     if (phase.status != .pending or phase.request_id != null) return error.PhaseAlreadySettled;
-    const operation = (try Store.operations.get(store, std.heap.page_allocator, request_id)) orelse return error.UnknownOperation;
+    const operation = (try Store.operations.get(store, arena, request_id)) orelse return error.UnknownOperation;
     if (operation.status != .created) return error.OperationAlreadyStarted;
-    const run = (try getRun(store, std.heap.page_allocator, run_id)) orelse return error.UnknownRun;
+    const run = (try getRun(store, arena, run_id)) orelse return error.UnknownRun;
     if (operation.server_id != run.server_id) return error.OperationServerMismatch;
+    if (operation.mutating != phase.is_mutation) return error.OperationMutationMismatch;
     var attached = try store.db.prepare("SELECT 1 FROM phase_attempts WHERE request_id = ?1 LIMIT 1");
     defer attached.deinit();
     try attached.bindText(1, request_id);
@@ -374,86 +401,109 @@ pub fn attachOperation(
     try store.db.exec("COMMIT");
 }
 
-/// Refreshes the phase from its operation's effective status. This is the only
-/// operation-to-phase projection; it preserves indeterminate until a later
-/// reconciliation supplies `resolved_status`.
-pub fn refreshPhase(store: *Store, run_id: []const u8, phase_id: []const u8, now: i64) Error!PhaseStatus {
-    const phase = (try getPhase(store, std.heap.page_allocator, run_id, phase_id)) orelse return error.UnknownPhase;
-    const request_id = phase.request_id orelse return phase.status;
-    const operation = (try Store.operations.get(store, std.heap.page_allocator, request_id)) orelse return error.UnknownOperation;
-    const next = PhaseStatus.fromOperation(operation.effectiveStatus());
-    if (next == phase.status) return next;
-    if (phase.status != .pending and phase.status != .submitted and phase.status != .indeterminate)
-        return error.InvalidStatusTransition;
-    var stmt = try store.db.prepare("UPDATE phase_attempts SET status = ?1, updated_at = ?2 WHERE id = ?3");
-    defer stmt.deinit();
-    try stmt.bindText(1, next.text());
-    try stmt.bindInt(2, now);
-    try stmt.bindInt(3, phase.id);
-    _ = try stmt.step();
-    return next;
-}
+const PhaseProjection = struct {
+    id: i64,
+    current: PhaseStatus,
+    next: PhaseStatus,
 
-/// Refresh all phases and derive the run status. No phase is executed or
-/// retried here. A run with any indeterminate phase remains indeterminate even
-/// when another phase failed, because the remote effect is still unknown.
-pub fn refreshRun(store: *Store, arena: Allocator, run_id: []const u8, now: i64) (Error || Allocator.Error)!RunStatus {
-    if (try getRun(store, arena, run_id) == null) return error.UnknownRun;
-    const rows = try phases(store, arena, run_id);
-    for (rows) |p| {
-        if (p.request_id == null) continue;
-        _ = refreshPhase(store, run_id, p.phase_id, now) catch |err| switch (err) {
-            error.UnknownPhase => return err,
-            error.UnknownOperation => return err,
-            else => return err,
-        };
+    const select =
+        \\SELECT p.id, p.status, p.request_id IS NOT NULL, o.status, o.resolved_status
+        \\FROM phase_attempts AS p LEFT JOIN operations AS o ON o.request_id = p.request_id
+        \\WHERE p.run_id = ?1
+    ;
+    const update = "UPDATE phase_attempts SET status = ?1, updated_at = ?2 WHERE id = ?3";
+
+    fn read(stmt: *Db.Stmt) Error!PhaseProjection {
+        const current = try PhaseStatus.parse(stmt.columnText(1));
+        var next = current;
+        if (stmt.columnInt(2) != 0) {
+            const observed = try op_state.Status.parse(stmt.columnOptText(3) orelse return error.UnknownOperation);
+            const effective = if (stmt.columnOptText(4)) |raw|
+                (try op_state.ResolvedStatus.parse(raw)).toStatus()
+            else
+                observed;
+            next = PhaseStatus.fromOperation(effective);
+            if (current != next and current != .pending and current != .submitted and current != .indeterminate)
+                return error.InvalidStatusTransition;
+        }
+        return .{ .id = stmt.columnInt(0), .current = current, .next = next };
     }
-    const updated = try phases(store, arena, run_id);
-    const next = deriveRunStatus(updated);
-    try setRunStatus(store, run_id, next, now);
-    return next;
+
+    fn write(change: PhaseProjection, stmt: *Db.Stmt, now: i64) Error!void {
+        try stmt.bindText(1, change.next.text());
+        try stmt.bindInt(2, now);
+        try stmt.bindInt(3, change.id);
+        _ = try stmt.step();
+    }
+};
+
+pub fn refreshPhase(store: *Store, run_id: []const u8, phase_id: []const u8, now: i64) Error!PhaseStatus {
+    try store.db.exec("BEGIN IMMEDIATE");
+    errdefer store.db.exec("ROLLBACK") catch {};
+    const projection = blk: {
+        var stmt = try store.db.prepare(PhaseProjection.select ++ " AND p.phase_id = ?2 ORDER BY p.attempt_no DESC LIMIT 1");
+        defer stmt.deinit();
+        try stmt.bindText(1, run_id);
+        try stmt.bindText(2, phase_id);
+        if (!try stmt.step()) return error.UnknownPhase;
+        break :blk try PhaseProjection.read(&stmt);
+    };
+    if (projection.current != projection.next) {
+        var update = try store.db.prepare(PhaseProjection.update);
+        defer update.deinit();
+        try projection.write(&update, now);
+    }
+    try store.db.exec("COMMIT");
+    return projection.next;
 }
 
-fn deriveRunStatus(rows: []const Phase) RunStatus {
-    if (rows.len == 0) return .created;
-    var all_completed = true;
-    var has_pending = false;
-    var has_indeterminate = false;
-    var first_failure: ?PhaseStatus = null;
-    for (rows) |p| switch (p.status) {
-        .completed => {},
-        .pending, .submitted => {
-            all_completed = false;
-            has_pending = true;
-        },
-        .indeterminate => {
-            all_completed = false;
-            has_indeterminate = true;
-        },
-        .failed, .timed_out, .cancelled => {
-            all_completed = false;
-            if (first_failure == null) first_failure = p.status;
-        },
+/// A run with an indeterminate phase remains indeterminate even if a different phase failed.
+pub fn refreshRun(store: *Store, arena: Allocator, run_id: []const u8, now: i64) Error!RunStatus {
+    // All projections must describe the same ledger snapshot, including the run status.
+    try store.db.exec("BEGIN IMMEDIATE");
+    errdefer store.db.exec("ROLLBACK") catch {};
+    const run = blk: {
+        var stmt = try store.db.prepare("SELECT status, updated_at FROM plan_runs WHERE run_id = ?1");
+        defer stmt.deinit();
+        try stmt.bindText(1, run_id);
+        if (!try stmt.step()) return error.UnknownRun;
+        break :blk .{ .status = try RunStatus.parse(stmt.columnText(0)), .updated_at = stmt.columnInt(1) };
     };
-    if (all_completed) return .completed;
-    if (has_indeterminate) return .indeterminate;
-    if (first_failure) |failure| return switch (failure) {
-        .timed_out => .timed_out,
-        .cancelled => .cancelled,
-        else => .failed,
-    };
-    if (has_pending) return .running;
-    return .failed;
+    var changes: std.ArrayList(PhaseProjection) = .empty;
+    defer changes.deinit(arena);
+    var next: RunStatus = .created;
+    {
+        var stmt = try store.db.prepare(PhaseProjection.select ++ " ORDER BY p.phase_index, p.attempt_no");
+        defer stmt.deinit();
+        try stmt.bindText(1, run_id);
+        while (try stmt.step()) {
+            const projection = try PhaseProjection.read(&stmt);
+            next = next.including(projection.next);
+            if (projection.current != projection.next) try changes.append(arena, projection);
+        }
+    }
+    if (changes.items.len != 0) {
+        var update = try store.db.prepare(PhaseProjection.update);
+        defer update.deinit();
+        for (changes.items) |change| {
+            try change.write(&update, now);
+            try update.reset();
+        }
+    }
+    // plan show exposes when the run was last refreshed, even when its status stayed the same.
+    if (run.status != next or run.updated_at != now) try setRunStatus(store, run_id, next, now);
+    try store.db.exec("COMMIT");
+    return next;
 }
 
 pub fn setRunStatus(store: *Store, run_id: []const u8, status: RunStatus, now: i64) Error!void {
-    if (try getRun(store, std.heap.page_allocator, run_id) == null) return error.UnknownRun;
     var stmt = try store.db.prepare("UPDATE plan_runs SET status = ?1, updated_at = ?2 WHERE run_id = ?3");
     defer stmt.deinit();
     try stmt.bindText(1, status.text());
     try stmt.bindInt(2, now);
     try stmt.bindText(3, run_id);
     _ = try stmt.step();
+    if (store.db.changes() == 0) return error.UnknownRun;
 }
 
 fn previousStatusLocked(store: *Store, run_id: []const u8, phase_index: i64) Error!?PhaseStatus {
@@ -492,13 +542,46 @@ test "phase status is exactly the operation projection" {
     inline for (fields.field_names, 0..) |f_name, idx| try t.expect(produced[idx] or std.mem.eql(u8, f_name, "pending"));
 }
 
-test "deriveRunStatus preserves indeterminate and fail-stop terminals" {
-    try std.testing.expectEqual(RunStatus.indeterminate, deriveRunStatus(&.{
-        .{ .id = 1, .run_id = "r", .phase_index = 0, .phase_id = "a", .attempt_no = 1, .is_mutation = false, .approved_at = null, .approved_by = null, .request_id = null, .status = .indeterminate, .created_at = 0, .updated_at = 0 },
-    }));
-    try std.testing.expectEqual(RunStatus.failed, deriveRunStatus(&.{
-        .{ .id = 1, .run_id = "r", .phase_index = 0, .phase_id = "a", .attempt_no = 1, .is_mutation = false, .approved_at = null, .approved_by = null, .request_id = null, .status = .failed, .created_at = 0, .updated_at = 0 },
-    }));
+test "run projection preserves indeterminate and the earliest failure" {
+    try std.testing.expectEqual(RunStatus.indeterminate, RunStatus.failed.including(.indeterminate).including(.completed));
+    try std.testing.expectEqual(RunStatus.timed_out, RunStatus.created.including(.pending).including(.timed_out).including(.failed));
+    try std.testing.expectEqual(RunStatus.running, RunStatus.created.including(.submitted).including(.completed));
+}
+
+test "refresh validates both observed and resolved statuses and updates only changed phases" {
+    const t = std.testing;
+    var store = try Store.open(":memory:");
+    defer store.close();
+    const run_id = "run";
+    try createRun(&store, .{ .run_id = run_id, .server_name = "host", .server_id = null, .plan_sha256 = "hash", .now = 10 });
+    try t.expectEqual(RunStatus.created, try refreshRun(&store, t.allocator, run_id, 10));
+    try t.expectError(error.UnknownRun, refreshRun(&store, t.allocator, "missing", 10));
+    try store.db.exec(
+        \\INSERT INTO operations(request_id, schema_version, server_name, kind, status, resolved_status, created_at, updated_at)
+        \\VALUES ('resolved', 1, 'host', 'exec', 'indeterminate', 'completed', 10, 10),
+        \\       ('finished', 1, 'host', 'exec', 'completed', NULL, 10, 10);
+        \\INSERT INTO phase_attempts(run_id, phase_index, phase_id, attempt_no, request_id, status, created_at, updated_at)
+        \\VALUES ('run', 0, 'a', 1, 'resolved', 'indeterminate', 10, 10),
+        \\       ('run', 1, 'b', 1, 'finished', 'submitted', 10, 10);
+    );
+    try t.expectEqual(RunStatus.completed, try refreshRun(&store, t.allocator, run_id, 11));
+    // Even a no-op UPDATE would fire this trigger, including during a later refresh.
+    try store.db.exec(
+        \\CREATE TEMP TRIGGER reject_phase_rewrite BEFORE UPDATE ON phase_attempts
+        \\BEGIN SELECT RAISE(ABORT, 'rewritten phase'); END;
+    );
+    try t.expectEqual(RunStatus.completed, try refreshRun(&store, t.allocator, run_id, 12));
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    try t.expectEqual(@as(i64, 12), (try getRun(&store, arena.allocator(), run_id)).?.updated_at);
+    try t.expectEqual(@as(i64, 11), (try getPhase(&store, arena.allocator(), run_id, "a")).?.updated_at);
+    try store.db.exec("PRAGMA ignore_check_constraints=ON");
+    try store.db.exec("UPDATE operations SET status='unknown' WHERE request_id='resolved'");
+    try t.expectError(error.UnknownStatus, refreshRun(&store, t.allocator, run_id, 13));
+    try store.db.exec("UPDATE operations SET status='indeterminate', resolved_status='submitted' WHERE request_id='resolved'");
+    try t.expectError(error.UnknownStatus, refreshPhase(&store, run_id, "a", 13));
+    try store.db.exec("UPDATE operations SET resolved_status=NULL WHERE request_id='resolved'");
+    try t.expectError(error.InvalidStatusTransition, refreshRun(&store, t.allocator, run_id, 13));
 }
 
 test "persistent attach is fail-stop and mutation approval is explicit" {
@@ -539,9 +622,9 @@ test "persistent attach is fail-stop and mutation approval is explicit" {
         .server_id = 1,
         .server_name = "lease-host",
         .kind = .exec,
+        .mutating = false,
         .now = 102,
     });
-    try attachOperation(&store, &run_id, "observe", &first, 103);
 
     const second = fixtures.testId("second-operation");
     try Store.operations.create(&store, .{
@@ -551,6 +634,9 @@ test "persistent attach is fail-stop and mutation approval is explicit" {
         .kind = .exec,
         .now = 104,
     });
+    try t.expectError(error.OperationMutationMismatch, attachOperation(&store, &run_id, "observe", &second, 104));
+    try t.expectError(error.OperationMutationMismatch, attachOperation(&store, &run_id, "mutate", &first, 104));
+    try attachOperation(&store, &run_id, "observe", &first, 104);
     try t.expectError(error.PreviousPhaseBlocked, attachOperation(&store, &run_id, "mutate", &second, 105));
 
     try approve(&store, &run_id, "mutate", "operator", 106);
@@ -559,11 +645,20 @@ test "persistent attach is fail-stop and mutation approval is explicit" {
     try Store.operations.advance(&store, &first, .connecting, 108);
     try Store.operations.advance(&store, &first, .submitted, 109);
     _ = try Store.receipts.settle(&store, &first, .{ .exited = .{ .exit_code = 0 } }, .{}, 110);
-    try t.expectEqual(PhaseStatus.completed, try refreshPhase(&store, &run_id, "observe", 111));
-    try attachOperation(&store, &run_id, "mutate", &second, 112);
     var arena_state = std.heap.ArenaAllocator.init(t.allocator);
     defer arena_state.deinit();
-    try t.expect((try getPhase(&store, arena_state.allocator(), &run_id, "mutate")).?.request_id != null);
+    const arena = arena_state.allocator();
+    try store.db.exec(
+        \\CREATE TEMP TRIGGER refuse_run_refresh BEFORE UPDATE ON plan_runs
+        \\BEGIN SELECT RAISE(ABORT, 'refused run update'); END;
+    );
+    try t.expectError(error.Constraint, refreshRun(&store, arena, &run_id, 111));
+    try t.expectEqual(PhaseStatus.pending, (try getPhase(&store, arena, &run_id, "observe")).?.status);
+    try store.db.exec("DROP TRIGGER refuse_run_refresh");
+    try t.expectEqual(RunStatus.running, try refreshRun(&store, arena, &run_id, 111));
+    try t.expectEqual(PhaseStatus.completed, try refreshPhase(&store, &run_id, "observe", 111));
+    try attachOperation(&store, &run_id, "mutate", &second, 112);
+    try t.expect((try getPhase(&store, arena, &run_id, "mutate")).?.request_id != null);
 }
 
 test "every declaration in this module is compile-checked" {

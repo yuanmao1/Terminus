@@ -240,6 +240,10 @@ pub const Stmt = struct {
         };
     }
 
+    pub fn reset(s: *Stmt) Error!void {
+        if (c.sqlite3_reset(s.handle) != c.SQLITE_OK) return s.failure();
+    }
+
     /// Column indexes are 0-based. The slice is only valid until the next
     /// step/deinit — dupe it before advancing.
     pub fn columnText(s: *Stmt, index: c_int) []const u8 {

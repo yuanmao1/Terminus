@@ -1566,6 +1566,19 @@ const find_holder_sql = std.fmt.comptimePrint(
     \\   AND c.state IN ({s})
 , .{holds_destination_sql});
 
+/// Older pulls stored the operator's spelling, including relative paths. Only
+/// live entries can conflict with a new claim or be adopted by a resume.
+pub fn heldLocalPaths(store: *Store, arena: Allocator) Error![]const []const u8 {
+    var stmt = try store.db.prepare(std.fmt.comptimePrint(
+        "SELECT dest_path FROM transfer_checkpoints WHERE dest_side = 'local' AND state IN ({s})",
+        .{holds_destination_sql},
+    ));
+    defer stmt.deinit();
+    var paths: std.ArrayList([]const u8) = .empty;
+    while (try stmt.step()) try paths.append(arena, try arena.dupe(u8, stmt.columnText(0)));
+    return paths.toOwnedSlice(arena);
+}
+
 /// Observed state of the staging partial, as probed before resuming.
 pub const PartialObservation = struct {
     exists: bool,
